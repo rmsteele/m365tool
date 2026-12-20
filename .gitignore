@@ -1,0 +1,28 @@
+# Never commit secrets, tenant settings or collected data.
+# (They live outside this folder on the VM; these rules are a second safeguard.)
+*.key
+*.pem
+*.pfx
+*.p12
+*.cer
+*.crt
+*.cred
+*.env
+.env*
+tenant.env
+github_deploy*
+secrets/
+config/
+state/
+raw/
+*.db
+*.db-wal
+*.db-shm
+*.jsonl.gz
+*.lock
+recovery-key*
+
+# Python
+__pycache__/
+*.pyc
+.venv/

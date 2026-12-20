@@ -1,0 +1,1056 @@
+#!/usr/bin/env python3
+"""m365tool dev dashboard: drill-down pages over the collector's database. Read-only, GET only.
+
+Levels: all tenants -> one tenant -> category -> item -> raw record.
+Listens on 127.0.0.1 only; reach it through an SSH tunnel.
+"""
+import collections, datetime as dt, html, json, re, sys, threading, urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from m365lib import db, parse, utcnow
+
+HOST, PORT = "127.0.0.1", 8443
+PAGE = 100
+MODERN_CLIENTS = {"Browser", "Mobile Apps and Desktop clients", ""}
+LOCAL = threading.local()
+
+
+def con():
+    if not hasattr(LOCAL, "c"):
+        LOCAL.c = db(readonly=True)
+    return LOCAL.c
+
+
+def q(sql, *a):
+    return con().execute(sql, a).fetchall()
+
+
+def q1(sql, *a):
+    r = con().execute(sql, a).fetchone()
+    return r[0] if r else None
+
+
+e = lambda s: html.escape("" if s is None else str(s))
+
+
+def strip_tags(s):
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", s or "")).strip()
+
+
+def url(path, **params):
+    p = {k: v for k, v in params.items() if v not in (None, "")}
+    return path + ("?" + urllib.parse.urlencode(p) if p else "")
+
+
+def a(href, text):
+    return f'<a href="{e(href)}">{e(text)}</a>'
+
+
+def when(s):
+    if not s:
+        return "—"
+    return e(s.replace("T", " ")[:19])
+
+
+def ago(s):
+    if not s:
+        return "never"
+    d = utcnow() - parse(s)
+    m = int(d.total_seconds() // 60)
+    if m < 1:
+        return "just now"
+    if m < 90:
+        return f"{m} min ago"
+    if m < 60 * 48:
+        return f"{m // 60} h ago"
+    return f"{m // 1440} days ago"
+
+
+def pct(n, d):
+    return round(100 * n / d) if d else 0
+
+
+# ---------------------------------------------------------------- snapshots + posture
+_cache = {}
+
+
+def snap(tid, kind):
+    row = q("SELECT taken, ok, data FROM snapshots WHERE tenant_id=? AND kind=?", tid, kind)
+    if not row:
+        return [], None, False
+    taken, ok, data = row[0]
+    key = (tid, kind)
+    if _cache.get(key, (None,))[0] != taken:
+        _cache[key] = (taken, json.loads(data))
+    d = _cache[key][1]
+    return (d if ok else []), taken, bool(ok)
+
+
+def posture(tid):
+    users, _, _ = snap(tid, "users")
+    mfa = {m["id"]: m for m in snap(tid, "mfa")[0]}
+    roles = snap(tid, "roles")[0]
+    skus = {s["skuId"]: s for s in snap(tid, "skus")[0]}
+    ca = snap(tid, "ca_policies")[0]
+    scores = snap(tid, "secure_scores")[0]
+    sd = snap(tid, "security_defaults")[0]
+    admin_roles = collections.defaultdict(list)
+    for r in roles:
+        for m in r.get("members", []):
+            admin_roles[m["id"]].append(r["displayName"])
+    now = utcnow()
+    for u in users:
+        u["_mfa"] = mfa.get(u["id"], {})
+        u["_roles"] = sorted(admin_roles.get(u["id"], []))
+        u["_licensed"] = bool(u.get("assignedLicenses"))
+        u["_skus"] = [skus.get(l["skuId"], {}).get("skuPartNumber", l["skuId"]) for l in u.get("assignedLicenses", [])]
+        last = (u.get("signInActivity") or {}).get("lastSuccessfulSignInDateTime") or \
+               (u.get("signInActivity") or {}).get("lastSignInDateTime")
+        u["_last"] = last
+        u["_stale"] = (not last) or (now - parse(last)).days >= 90
+        u["_member"] = u.get("userType") == "Member"
+        u["_mfa_ok"] = bool(u["_mfa"].get("isMfaRegistered"))
+    return {"users": users, "roles": roles, "skus": skus, "ca": ca, "score": scores[0] if scores else None,
+            "scores": scores, "security_defaults": sd, "admin_roles": admin_roles}
+
+
+def user_filter(p, f):
+    us = p["users"]
+    return {
+        "all": lambda: us,
+        "active": lambda: [u for u in us if u.get("accountEnabled") and u["_member"] and u["_licensed"]],
+        "nomfa": lambda: [u for u in us if u.get("accountEnabled") and u["_member"] and u["_licensed"] and not u["_mfa_ok"]],
+        "admins": lambda: [u for u in us if u["_roles"]],
+        "admins_nomfa": lambda: [u for u in us if u["_roles"] and not u["_mfa_ok"] and u.get("accountEnabled")],
+        "disabled": lambda: [u for u in us if not u.get("accountEnabled")],
+        "guests": lambda: [u for u in us if u.get("userType") == "Guest"],
+        "stale": lambda: [u for u in us if u.get("accountEnabled") and u["_licensed"] and u["_stale"]],
+        "unlicensed": lambda: [u for u in us if u.get("accountEnabled") and u["_member"] and not u["_licensed"]],
+    }.get(f, lambda: us)()
+
+
+USER_FILTERS = [("active", "Active licensed"), ("nomfa", "No MFA"), ("admins", "Admins"),
+                ("admins_nomfa", "Admins without MFA"), ("stale", "No sign-in 90 days"), ("guests", "Guests"),
+                ("unlicensed", "Unlicensed members"), ("disabled", "Disabled"), ("all", "All")]
+
+SEV_ORDER = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Info": 4}
+
+
+def findings(tid):
+    """Rule checks. Each: key, severity, title, detail, link to the evidence."""
+    p = posture(tid)
+    out = []
+    T = f"/t/{tid}"
+    since7 = (utcnow() - dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S")
+    since24 = (utcnow() - dt.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S")
+
+    def add(key, sev, title, detail, link):
+        out.append({"key": key, "sev": sev, "title": title, "detail": detail, "link": link})
+
+    n = len(user_filter(p, "admins_nomfa"))
+    if n:
+        add("admins_nomfa", "Critical", f"{n} admin account(s) without MFA registered",
+            "Admin accounts are the first target in a breach. Register MFA or remove the role.",
+            url(f"{T}/users", f="admins_nomfa"))
+    act, nomfa = user_filter(p, "active"), user_filter(p, "nomfa")
+    if nomfa:
+        add("nomfa", "High", f"{len(nomfa)} of {len(act)} active licensed users have no MFA registered",
+            "Accounts without MFA can be taken over with a stolen password.", url(f"{T}/users", f="nomfa"))
+    enabled_ca = [x for x in p["ca"] if x.get("state") == "enabled"]
+    sd_on = bool((p["security_defaults"] or {}).get("isEnabled")) if isinstance(p["security_defaults"], dict) else False
+    if not enabled_ca and not sd_on:
+        add("no_ca", "High", "No Conditional Access policy is enforced and security defaults are off",
+            "Nothing forces MFA at sign-in.", f"{T}/ca")
+    ro = [x for x in p["ca"] if x.get("state") == "enabledForReportingButNotEnforced"]
+    if ro:
+        add("ca_report_only", "Low", f"{len(ro)} Conditional Access policy(ies) in report-only mode",
+            "Report-only policies log what they would do but block nothing.", url(f"{T}/ca", state="report"))
+    ga = [u for u in p["users"] if "Global Administrator" in u["_roles"]]
+    if len(ga) > 4:
+        add("ga_many", "Medium", f"{len(ga)} Global Administrators",
+            "Microsoft recommends fewer than 5. Use narrower roles where possible.", url(f"{T}/role", name="Global Administrator"))
+    elif len(ga) == 1:
+        add("ga_one", "Low", "Only 1 Global Administrator", "Keep a second admin or a break-glass account.",
+            url(f"{T}/role", name="Global Administrator"))
+    legacy = q("SELECT client_app, COUNT(*) n FROM signins WHERE tenant_id=? AND created>=? GROUP BY 1",
+               tid, since7)
+    legacy = [r for r in legacy if (r["client_app"] or "") not in MODERN_CLIENTS]
+    if legacy:
+        tot = sum(r["n"] for r in legacy)
+        add("legacy", "Medium", f"{tot} legacy-authentication sign-in(s) in 7 days",
+            "Legacy protocols skip MFA: " + ", ".join(f'{r["client_app"]} ({r["n"]})' for r in legacy),
+            url(f"{T}/signins", legacy=1))
+    noisy = q("SELECT upn, COUNT(*) n FROM signins WHERE tenant_id=? AND created>=? AND error_code<>0 "
+              "GROUP BY upn HAVING n>=10 ORDER BY n DESC", tid, since24)
+    if noisy:
+        add("fail_spike", "Medium", f"{len(noisy)} account(s) with 10+ failed sign-ins in 24 hours",
+            ", ".join(f'{r["upn"]} ({r["n"]})' for r in noisy[:5]), url(f"{T}/signins", status="fail", hours=24))
+    countries = q("SELECT country, COUNT(*) n FROM signins WHERE tenant_id=? AND created>=? AND error_code=0 "
+                  "AND country<>'' GROUP BY 1 ORDER BY 2 DESC", tid, since7)
+    if len(countries) > 1:
+        home = countries[0]["country"]
+        other = countries[1:]
+        add("foreign", "Medium", f"Successful sign-ins from {len(other)} country(ies) besides {home}",
+            ", ".join(f'{r["country"]} ({r["n"]})' for r in other[:8]), url(f"{T}/signins", status="ok", notcountry=home))
+    rules = q("SELECT COUNT(*) n FROM events WHERE tenant_id=? AND creation_time>=? AND operation IN "
+              "('New-InboxRule','Set-InboxRule','UpdateInboxRules')", tid, since7)[0]["n"]
+    if rules:
+        add("inbox_rules", "Medium", f"{rules} inbox rule change(s) in 7 days",
+            "Attackers hide mail with inbox rules. Check each one.", url(f"{T}/events", ops="inbox_rules"))
+    fwd = q("SELECT COUNT(*) n FROM events WHERE tenant_id=? AND creation_time>=? AND operation='Set-Mailbox' "
+            "AND (raw LIKE '%ForwardingSmtpAddress%' OR raw LIKE '%DeliverToMailboxAndForward%')", tid, since7)[0]["n"]
+    if fwd:
+        add("forwarding", "High", f"{fwd} mailbox forwarding change(s) in 7 days",
+            "Mail forwarding to outside addresses is a common data-theft step.", url(f"{T}/events", ops="forwarding"))
+    consent = q("SELECT COUNT(*) n FROM events WHERE tenant_id=? AND creation_time>=? AND operation LIKE 'Consent to application%'",
+                tid, since7)[0]["n"]
+    if consent:
+        add("consent", "Medium", f"{consent} app consent grant(s) in 7 days",
+            "Check that each app is one you expect.", url(f"{T}/events", ops="consent"))
+    stale = user_filter(p, "stale")
+    if stale:
+        add("stale", "Low", f"{len(stale)} enabled licensed account(s) with no sign-in for 90 days",
+            "Disable or unlicense unused accounts.", url(f"{T}/users", f="stale"))
+    sc = p["score"]
+    if sc and sc.get("maxScore") and pct(sc["currentScore"], sc["maxScore"]) < 50:
+        add("score", "Medium", f"Secure Score is {pct(sc['currentScore'], sc['maxScore'])}%",
+            f"{sc['currentScore']:.1f} of {sc['maxScore']:.1f}. The biggest gains are listed on the Secure Score page.",
+            f"{T}/score")
+    spare = [(s["skuPartNumber"], (s.get("prepaidUnits") or {}).get("enabled", 0) - s.get("consumedUnits", 0))
+             for s in p["skus"].values()]
+    spare = [(k, v) for k, v in spare if v > 0 and (k or "").upper() not in {"FLOW_FREE", "WINDOWS_STORE", "POWER_BI_STANDARD"}]
+    if spare:
+        add("spare_licenses", "Info", f"{sum(v for _, v in spare)} paid license(s) unassigned",
+            ", ".join(f"{k} ({v})" for k, v in spare), f"{T}/licenses")
+    last_run = q("SELECT finished, ok FROM runs WHERE tenant_id=? ORDER BY started DESC LIMIT 1", tid)
+    if not last_run or utcnow() - parse(last_run[0]["finished"]) > dt.timedelta(hours=1):
+        add("collector", "High", "Collector has not reported in over an hour",
+            "Audit data older than 7 days is lost if collection stops.", "/health")
+    elif not last_run[0]["ok"]:
+        add("collector_err", "Medium", "Last collector run had errors", "See the health page.", "/health")
+    out.sort(key=lambda f: SEV_ORDER[f["sev"]])
+    return out
+
+
+EVENT_OPS = {
+    "inbox_rules": ("Inbox rule changes", "operation IN ('New-InboxRule','Set-InboxRule','UpdateInboxRules')"),
+    "forwarding": ("Mailbox forwarding changes", "operation='Set-Mailbox' AND (raw LIKE '%ForwardingSmtpAddress%' "
+                                                 "OR raw LIKE '%DeliverToMailboxAndForward%')"),
+    "consent": ("App consent grants", "operation LIKE 'Consent to application%'"),
+}
+
+
+# ---------------------------------------------------------------- rendering helpers
+CSS = """
+:root{--bg:#f6f7f9;--card:#fff;--ink:#1d2330;--muted:#667085;--line:#e4e7ec;--accent:#2563eb;
+--crit:#b42318;--high:#d92d20;--med:#dc6803;--low:#1570ef;--info:#667085;--ok:#079455}
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
+background:var(--bg);color:var(--ink)}a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+header{background:#101828;color:#fff;padding:10px 24px;display:flex;gap:24px;align-items:center}
+header b{font-size:15px}header a{color:#d0d5dd}header .sp{flex:1}
+.crumbs{padding:12px 24px 0;color:var(--muted)}.crumbs a{color:var(--muted)}.crumbs span{margin:0 6px}
+main{padding:12px 24px 40px;max-width:1400px}h1{font-size:22px;margin:4px 0 4px}h2{font-size:16px;margin:24px 0 8px}
+.sub{color:var(--muted);margin-bottom:12px}
+nav.tabs{display:flex;gap:4px;flex-wrap:wrap;margin:10px 0 14px;border-bottom:1px solid var(--line)}
+nav.tabs a{padding:7px 12px;color:var(--muted);border-bottom:2px solid transparent}
+nav.tabs a.on{color:var(--ink);border-color:var(--accent);font-weight:600}
+.tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px;display:block;color:inherit}
+a.tile:hover{border-color:var(--accent);text-decoration:none}
+.tile .k{color:var(--muted);font-size:12px}.tile .v{font-size:24px;font-weight:650;margin-top:2px}
+.tile .s{color:var(--muted);font-size:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:14px;margin-bottom:12px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:900px){.grid2{grid-template-columns:1fr}}
+table{border-collapse:collapse;width:100%;background:var(--card)}th,td{text-align:left;padding:6px 10px;
+border-bottom:1px solid var(--line);vertical-align:top}th{font-size:12px;color:var(--muted);font-weight:600;background:#fafbfc}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}.tw{border:1px solid var(--line);border-radius:8px;overflow:auto}
+.sev{display:inline-block;min-width:64px;text-align:center;border-radius:10px;padding:1px 8px;font-size:12px;font-weight:600;color:#fff}
+.Critical{background:var(--crit)}.High{background:var(--high)}.Medium{background:var(--med)}.Low{background:var(--low)}
+.Info{background:var(--info)}.okb{background:var(--ok)}
+.pill{display:inline-block;border:1px solid var(--line);border-radius:12px;padding:2px 10px;margin:0 6px 6px 0;color:var(--ink)}
+.pill.on{background:var(--ink);color:#fff;border-color:var(--ink)}
+.bar{height:8px;background:var(--accent);border-radius:4px;min-width:2px}.muted{color:var(--muted)}
+pre{background:#0b1020;color:#d1e0ff;padding:14px;border-radius:8px;overflow:auto;font-size:12px;line-height:1.4}
+.legend span{display:inline-flex;align-items:center;gap:5px;margin-right:14px;font-size:12px;color:var(--muted)}
+.legend i{width:10px;height:10px;border-radius:2px;display:inline-block}
+.kv td:first-child{color:var(--muted);width:220px}
+.titlebar{display:flex;align-items:center;gap:12px}.back{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:8px;border:1px solid var(--line);background:var(--card);font-size:20px;color:var(--ink)}.back:hover{border-color:var(--accent);text-decoration:none}svg a rect:hover{opacity:.75}.pager{margin:10px 0}.pager a{margin-right:12px}
+"""
+
+PALETTE = ["#2563eb", "#0e9f6e", "#f59e0b", "#8b5cf6", "#ef4444", "#06b6d4", "#64748b"]
+
+
+NAV_JS = """(function(){
+  var b = document.getElementById('back');
+  function goBack(){
+    var same = document.referrer && document.referrer.indexOf(location.origin + '/') === 0;
+    if (same && history.length > 1) { history.back(); }
+    else if (b) { location.href = b.getAttribute('href'); }
+  }
+  document.addEventListener('keydown', function(ev){
+    if (ev.key === 'Escape' && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey) { ev.preventDefault(); goBack(); }
+  });
+  if (b) b.addEventListener('click', function(ev){
+    if (ev.button === 0 && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) { ev.preventDefault(); goBack(); }
+  });
+})();"""
+
+
+def page(title, crumbs, body, sub=""):
+    cr = '<span>›</span>'.join(a(h, t) if h else e(t) for h, t in crumbs)
+    parents = [h for h, _ in crumbs if h]
+    up = parents[-1] if parents else "/"
+    back = "" if title == "All tenants" and len(crumbs) == 1 else \
+        f'<a id="back" class="back" href="{e(up)}" title="Back to the page you came from (Esc)">&#8592;</a>'
+    return f"""<!doctype html><html><head><meta charset="utf-8"><title>{e(title)} · m365tool</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><style>{CSS}</style></head><body>
+<header><b>m365tool</b><a href="/">All tenants</a><a href="/findings">All findings</a><a href="/health">Collector health</a>
+<span class="sp"></span><span class="muted">dev · read-only · times UTC · Esc = back</span></header>
+<div class="crumbs">{cr}</div><main><div class="titlebar">{back}<h1>{e(title)}</h1></div>
+{f'<div class="sub">{sub}</div>' if sub else ''}{body}</main><script src="/static/nav.js"></script></body></html>"""
+
+
+def tile(k, v, s="", href=None):
+    inner = f'<div class="k">{e(k)}</div><div class="v">{e(v)}</div><div class="s">{s}</div>'
+    return f'<a class="tile" href="{e(href)}">{inner}</a>' if href else f'<div class="tile">{inner}</div>'
+
+
+def table(cols, rows, empty="Nothing to show."):
+    if not rows:
+        return f'<div class="card muted">{e(empty)}</div>'
+    head = "".join(f'<th class="{"n" if c.endswith("#") else ""}">{e(c.rstrip("#"))}</th>' for c in cols)
+    body = "".join("<tr>" + "".join(f'<td class="{"n" if cols[i].endswith("#") else ""}">{v}</td>'
+                                    for i, v in enumerate(r)) + "</tr>" for r in rows)
+    return f'<div class="tw"><table><tr>{head}</tr>{body}</table></div>'
+
+
+def barlist(rows, link):
+    """rows: [(label, count)] -> table with inline bars; link(label) gives the drill-down URL."""
+    if not rows:
+        return '<div class="card muted">Nothing to show.</div>'
+    top = max(n for _, n in rows) or 1
+    return table(["Item", "Count#", ""], [(a(link(l), l if l not in (None, "") else "(blank)"), f"{n:,}",
+                                           f'<div class="bar" style="width:{max(2, 220 * n // top)}px"></div>')
+                                          for l, n in rows])
+
+
+FIXED_COLORS = {"Success": "#0e9f6e", "Failure": "#d92d20"}
+
+
+def color(j, k):
+    return FIXED_COLORS.get(k) or PALETTE[j % len(PALETTE)]
+
+
+def nice_max(n):
+    """Smallest axis top of the form 4 x (1, 2, 2.5 or 5 x 10^k) that fits n, so the gridlines get round labels."""
+    for mag in range(0, 10):
+        for step in (1, 2, 2.5, 5):
+            v = step * 10 ** mag
+            if v * 4 >= n and v == int(v):
+                return int(v * 4)
+    return n
+
+
+def stacked_days(series_by_day, keys, days, height=170, link=None):
+    """series_by_day: {day: {key: n}} -> stacked bar SVG, one bar per day, plus legend."""
+    W, H, pad, lw, top = 760, height, 28, 44, 10
+    tot = [sum(series_by_day.get(d, {}).values()) for d in days]
+    mx = nice_max(max(tot + [1]))
+    bw = (W - lw - 10) / max(1, len(days))
+    svg = [f'<svg viewBox="0 -{top} {W} {H + pad + top}" width="100%" role="img">']
+    for i in range(5):
+        y = H - H * i / 4
+        svg.append(f'<line x1="{lw}" x2="{W}" y1="{y:.1f}" y2="{y:.1f}" stroke="#eef0f3"/>'
+                   f'<text x="{lw - 6}" y="{y + 4:.1f}" font-size="10" text-anchor="end" fill="#98a2b3">{int(mx * i / 4):,}</text>')
+    for i, d in enumerate(days):
+        x, y0 = lw + i * bw + bw * 0.15, H
+        for j, k in enumerate(keys):
+            n = series_by_day.get(d, {}).get(k, 0)
+            if not n:
+                continue
+            h = H * n / mx
+            rect = (f'<rect x="{x:.1f}" y="{y0 - h:.1f}" width="{bw * 0.7:.1f}" height="{h:.1f}" '
+                    f'fill="{color(j, k)}"><title>{e(d)} {e(k)}: {n:,}</title></rect>')
+            svg.append(f'<a href="{e(link(d, k))}">{rect}</a>' if link else rect)
+            y0 -= h
+        svg.append(f'<text x="{x + bw * 0.35:.1f}" y="{H + 16}" font-size="10" text-anchor="middle" fill="#667085">{e(d[5:])}</text>')
+    svg.append("</svg>")
+    legend = "".join(f'<span><i style="background:{color(j, k)}"></i>{e(k)}</span>' for j, k in enumerate(keys))
+    return f'<div class="legend">{legend}</div>' + "".join(svg)
+
+
+def last_days(n=8):
+    today = utcnow().date()
+    return [(today - dt.timedelta(days=i)).isoformat() for i in range(n - 1, -1, -1)]
+
+
+def pager(base, params, pg, n):
+    pages = (n + PAGE - 1) // PAGE
+    if pages <= 1:
+        return ""
+    out = [f'<span class="muted">Page {pg} of {pages} · {n:,} rows</span>']
+    if pg > 1:
+        out.append(a(url(base, **params, page=pg - 1), "‹ Previous"))
+    if pg < pages:
+        out.append(a(url(base, **params, page=pg + 1), "Next ›"))
+    return '<div class="pager">' + " ".join(out) + "</div>"
+
+
+def tenant_name(tid):
+    return q1("SELECT name FROM tenants WHERE tenant_id=?", tid) or tid
+
+
+def tabs(tid, on):
+    items = [("", "Overview"), ("/findings", "Findings"), ("/users", "Users"), ("/signins", "Sign-ins"),
+             ("/activity", "Activity"), ("/roles", "Admin roles"), ("/ca", "Conditional Access"),
+             ("/licenses", "Licenses"), ("/score", "Secure Score")]
+    return '<nav class="tabs">' + "".join(
+        f'<a class="{"on" if k == on else ""}" href="/t/{e(tid)}{k}">{e(v)}</a>' for k, v in items) + "</nav>"
+
+
+def tcrumbs(tid, *more):
+    return [("/", "All tenants"), (f"/t/{tid}", tenant_name(tid))] + list(more)
+
+
+# ---------------------------------------------------------------- pages
+def p_fleet(_):
+    rows = []
+    tenants = q("SELECT * FROM tenants ORDER BY name")
+    tot_users = tot_find = tot_crit = 0
+    for t in tenants:
+        tid = t["tenant_id"]
+        p = posture(tid)
+        f = findings(tid)
+        act = user_filter(p, "active")
+        mfa_ok = len([u for u in act if u["_mfa_ok"]])
+        sc = p["score"]
+        fails = q1("SELECT COUNT(*) FROM signins WHERE tenant_id=? AND created>=? AND error_code<>0", tid,
+                   (utcnow() - dt.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S"))
+        ev24 = q1("SELECT COUNT(*) FROM events WHERE tenant_id=? AND creation_time>=?", tid,
+                  (utcnow() - dt.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S"))
+        last = q1("SELECT MAX(finished) FROM runs WHERE tenant_id=?", tid)
+        worst = f[0]["sev"] if f else None
+        sevs = collections.Counter(x["sev"] for x in f)
+        tot_users += len(act)
+        tot_find += len(f)
+        tot_crit += sevs["Critical"] + sevs["High"]
+        rows.append((
+            f'<span class="sev {worst or "okb"}">{e(worst or "OK")}</span>',
+            a(f"/t/{tid}", t["name"] or tid),
+            f"{len(act):,}",
+            a(url(f"/t/{tid}/users", f="nomfa"), f"{pct(mfa_ok, len(act))}%"),
+            a(f"/t/{tid}/score", f"{pct(sc['currentScore'], sc['maxScore'])}%" if sc else "—"),
+            a(f"/t/{tid}/ca", str(len([x for x in p['ca'] if x.get('state') == 'enabled']))),
+            a(url(f"/t/{tid}/signins", status="fail", hours=24), f"{fails:,}"),
+            a(f"/t/{tid}/activity", f"{ev24:,}"),
+            a(f"/t/{tid}/findings", " · ".join(f"{sevs[s]} {s}" for s in SEV_ORDER if sevs[s]) or "none"),
+            e(ago(last))))
+    one = tenants[0]["tenant_id"] if len(tenants) == 1 else None
+    body = '<div class="tiles">' + tile("Tenants", len(tenants), "", f"/t/{one}" if one else None) + \
+        tile("Active licensed users", f"{tot_users:,}", "", url(f"/t/{one}/users", f="active") if one else None) + \
+        tile("Open findings", tot_find, "", "/findings") + tile("Critical + high", tot_crit, "", url("/findings", sev="high")) + \
+        "</div><h2>Tenants</h2>" + \
+        table(["Status", "Tenant", "Users#", "MFA registered#", "Secure Score#", "CA enforced#",
+               "Failed sign-ins 24h#", "Audit events 24h#", "Findings", "Last collected"], rows,
+              "No tenants yet. The collector adds a tenant after its first posture snapshot.")
+    return page("All tenants", [("/", "All tenants")], body, "Every connected tenant. Click a tenant or any number to drill in.")
+
+
+def p_all_findings(params):
+    high = params.get("sev") == "high"
+    rows = []
+    for t in q("SELECT * FROM tenants ORDER BY name"):
+        for x in findings(t["tenant_id"]):
+            if high and x["sev"] not in ("Critical", "High"):
+                continue
+            rows.append((SEV_ORDER[x["sev"]], (f'<a href="{e(url("/findings", sev="high"))}"><span class="sev {x["sev"]}">{x["sev"]}</span></a>',
+                         a(f'/t/{t["tenant_id"]}', t["name"]), a(x["link"], x["title"]), e(x["detail"]))))
+    rows.sort(key=lambda r: r[0])
+    pills = (f'<a class="pill {"" if high else "on"}" href="/findings">All</a>'
+             f'<a class="pill {"on" if high else ""}" href="{e(url("/findings", sev="high"))}">Critical and high only</a>')
+    return page("All findings", [("/", "All tenants"), (None, "All findings")],
+                pills + table(["Severity", "Tenant", "Finding", "Why it matters"], [r[1] for r in rows], "No findings."),
+                "Every tenant's findings in one list, worst first.")
+
+
+def p_tenant(tid):
+    p = posture(tid)
+    f = findings(tid)
+    act = user_filter(p, "active")
+    nomfa = user_filter(p, "nomfa")
+    admins = user_filter(p, "admins")
+    sc = p["score"]
+    since24 = (utcnow() - dt.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S")
+    fails = q1("SELECT COUNT(*) FROM signins WHERE tenant_id=? AND created>=? AND error_code<>0", tid, since24)
+    sis = q1("SELECT COUNT(*) FROM signins WHERE tenant_id=? AND created>=?", tid, since24)
+    ev24 = q1("SELECT COUNT(*) FROM events WHERE tenant_id=? AND creation_time>=?", tid, since24)
+    T = f"/t/{tid}"
+    tl = '<div class="tiles">' + \
+        tile("Active licensed users", f"{len(act):,}", f"{len(p['users'])} accounts in total", url(f"{T}/users", f="active")) + \
+        tile("MFA registered", f"{pct(len(act) - len(nomfa), len(act))}%", f"{len(nomfa)} without MFA", url(f"{T}/users", f="nomfa")) + \
+        tile("Admin accounts", len(admins), f"{len(user_filter(p, 'admins_nomfa'))} without MFA", url(f"{T}/users", f="admins")) + \
+        tile("Secure Score", f"{pct(sc['currentScore'], sc['maxScore'])}%" if sc else "—",
+             f"{sc['currentScore']:.0f} of {sc['maxScore']:.0f}" if sc else "", f"{T}/score") + \
+        tile("CA policies enforced", len([x for x in p["ca"] if x.get("state") == "enabled"]), f"{len(p['ca'])} in total", f"{T}/ca") + \
+        tile("Sign-ins 24h", f"{sis:,}", f"{fails:,} failed", url(f"{T}/signins", hours=24)) + \
+        tile("Audit events 24h", f"{ev24:,}", "all workloads", f"{T}/activity") + \
+        tile("Findings", len(f), " · ".join(f"{n} {s}" for s, n in collections.Counter(x["sev"] for x in f).items()), f"{T}/findings") + \
+        "</div>"
+    days = last_days()
+    by = collections.defaultdict(dict)
+    wls = [r["workload"] for r in q("SELECT workload, COUNT(*) n FROM events WHERE tenant_id=? GROUP BY 1 ORDER BY 2 DESC", tid)]
+    for r in q("SELECT substr(creation_time,1,10) d, workload, COUNT(*) n FROM events WHERE tenant_id=? AND creation_time>=? GROUP BY 1,2",
+               tid, days[0]):
+        by[r["d"]][r["workload"]] = r["n"]
+    sby = collections.defaultdict(dict)
+    for r in q("SELECT substr(created,1,10) d, CASE WHEN error_code=0 THEN 'Success' ELSE 'Failure' END k, COUNT(*) n "
+               "FROM signins WHERE tenant_id=? AND created>=? GROUP BY 1,2", tid, days[0]):
+        sby[r["d"]][r["k"]] = r["n"]
+    ftable = table(["Severity", "Finding"], [(f'<span class="sev {x["sev"]}">{x["sev"]}</span>',
+                                             a(x["link"], x["title"]) + f'<div class="muted">{e(x["detail"])}</div>')
+                                            for x in f[:6]], "No findings.")
+    body = tabs(tid, "") + tl + '<h2>Top findings</h2>' + ftable + \
+        (f'<p>{a(f"{T}/findings", f"All {len(f)} findings ›")}</p>' if len(f) > 6 else "") + \
+        '<div class="grid2"><div class="card"><b>Audit events per day, by workload</b>' + \
+        stacked_days(by, wls, days, link=lambda d, k: url(f"{T}/events", workload=k, day=d)) + \
+        '</div><div class="card"><b>Sign-ins per day</b>' + \
+        stacked_days(sby, ["Success", "Failure"], days, link=lambda d, k: url(f"{T}/signins", day=d, status="ok" if k == "Success" else "fail")) + \
+        "</div></div>"
+    return page(tenant_name(tid), tcrumbs(tid)[:-1] + [(None, tenant_name(tid))], body,
+                f"Tenant ID {e(tid)} · posture snapshot {ago(snap(tid, 'users')[1])}")
+
+
+def p_findings(tid):
+    f = findings(tid)
+    rows = [(f'<span class="sev {x["sev"]}">{x["sev"]}</span>', a(x["link"], x["title"]), e(x["detail"]),
+             a(x["link"], "Evidence ›")) for x in f]
+    return page("Findings", tcrumbs(tid, (None, "Findings")),
+                tabs(tid, "/findings") + table(["Severity", "Finding", "Why it matters", ""], rows, "No findings."),
+                "Rule checks over the latest posture snapshot, sign-ins and audit log. Each links to the evidence.")
+
+
+def p_users(tid, params):
+    p = posture(tid)
+    f = params.get("f", "active")
+    us = sorted(user_filter(p, f), key=lambda u: (u.get("displayName") or "").lower())
+    pills = "".join(f'<a class="pill {"on" if k == f else ""}" href="{e(url(f"/t/{tid}/users", f=k))}">{e(v)} '
+                    f'({len(user_filter(p, k))})</a>' for k, v in USER_FILTERS)
+    rows = [(a(f"/t/{tid}/user/{u['id']}", u.get("displayName") or u.get("userPrincipalName")),
+             e(u.get("userPrincipalName")),
+             a(f"/t/{tid}/user/{u['id']}", "Yes") if u["_mfa_ok"] else
+             f'<a href="{e(url(f"/t/{tid}/users", f="nomfa"))}"><span class="sev High">No</span></a>',
+             ", ".join(a(url(f"/t/{tid}/role", name=r), r) for r in u["_roles"]) or '<span class="muted">—</span>',
+             ", ".join(a(f"/t/{tid}/license/{l['skuId']}", k) for l, k in zip(u.get("assignedLicenses", []), u["_skus"]))
+             or a(url(f"/t/{tid}/users", f="unlicensed"), "none"),
+             a(url(f"/t/{tid}/users", f="all" if u.get("accountEnabled") else "disabled"),
+               "Enabled" if u.get("accountEnabled") else "Disabled"),
+             a(url(f"/t/{tid}/users", f="guests" if u.get("userType") == "Guest" else "all"), u.get("userType")),
+             a(url(f"/t/{tid}/signins", user=u.get("userPrincipalName")), (u["_last"] or "never").replace("T", " ")[:19])
+             ) for u in us]
+    label = dict(USER_FILTERS).get(f, "All")
+    return page(f"Users: {label}", tcrumbs(tid, (f"/t/{tid}/users", "Users"), (None, label)),
+                tabs(tid, "/users") + pills + table(["Name", "Sign-in name", "MFA", "Admin roles", "Licenses",
+                                                      "State", "Type", "Last sign-in"], rows))
+
+
+def p_user(tid, uid):
+    p = posture(tid)
+    u = next((x for x in p["users"] if x["id"] == uid), None)
+    if not u:
+        return None
+    upn = u.get("userPrincipalName") or ""
+    m = u["_mfa"]
+    kv = [("Sign-in name", e(upn)), ("Display name", e(u.get("displayName"))), ("Job title", e(u.get("jobTitle"))),
+          ("Department", e(u.get("department"))), ("Type", e(u.get("userType"))),
+          ("State", "Enabled" if u.get("accountEnabled") else "Disabled"), ("Created", when(u.get("createdDateTime"))),
+          ("Last successful sign-in", a(url(f"/t/{tid}/signins", user=upn), (u["_last"] or "never").replace("T", " ")[:19])),
+          ("MFA registered", a(url(f"/t/{tid}/users", f="active"), "Yes") if u["_mfa_ok"] else
+           f'<a href="{e(url(f"/t/{tid}/users", f="nomfa"))}"><span class="sev High">No</span></a>'),
+          ("Methods registered", e(", ".join(m.get("methodsRegistered") or [])) or "none"),
+          ("Default MFA method", e(m.get("defaultMfaMethod"))),
+          ("Passwordless capable", "Yes" if m.get("isPasswordlessCapable") else "No"),
+          ("Admin roles", ", ".join(a(url(f"/t/{tid}/role", name=r), r) for r in u["_roles"]) or "none"),
+          ("Licenses", ", ".join(a(f"/t/{tid}/license/{l['skuId']}", s) for l, s in zip(u.get("assignedLicenses", []), u["_skus"])) or "none")]
+    si = q("SELECT * FROM signins WHERE tenant_id=? AND (user_id=? OR upn=? COLLATE NOCASE) ORDER BY created DESC LIMIT 25",
+           tid, uid, upn)
+    ev = q("SELECT id, creation_time, workload, operation, client_ip, result_status FROM events WHERE tenant_id=? "
+           "AND user_id=? COLLATE NOCASE ORDER BY creation_time DESC LIMIT 25", tid, upn)
+    evn = q1("SELECT COUNT(*) FROM events WHERE tenant_id=? AND user_id=? COLLATE NOCASE", tid, upn)
+    sin = q1("SELECT COUNT(*) FROM signins WHERE tenant_id=? AND (user_id=? OR upn=? COLLATE NOCASE)", tid, uid, upn)
+    ops = [(r["operation"], r["n"]) for r in q("SELECT operation, COUNT(*) n FROM events WHERE tenant_id=? AND user_id=? "
+                                               "COLLATE NOCASE GROUP BY 1 ORDER BY 2 DESC LIMIT 12", tid, upn)]
+    body = tabs(tid, "/users") + '<div class="grid2"><div>' + table(["Field", "Value"], kv).replace("<table>", '<table class="kv">') + \
+        f'</div><div><b>What this user did (7 days)</b>' + barlist(ops, lambda o: url(f"/t/{tid}/events", user=upn, op=o)) + \
+        "</div></div>" + \
+        f'<h2>Recent sign-ins ({sin:,}) · {a(url(f"/t/{tid}/signins", user=upn), "all ›")}</h2>' + signin_table(tid, si) + \
+        f'<h2>Recent audit events ({evn:,}) · {a(url(f"/t/{tid}/events", user=upn), "all ›")}</h2>' + event_table(tid, ev)
+    return page(u.get("displayName") or upn, tcrumbs(tid, (f"/t/{tid}/users", "Users"), (None, u.get("displayName") or upn)), body)
+
+
+def signin_table(tid, rows):
+    return table(["Time", "User", "App", "Client", "Location", "IP", "Result", "CA"], [
+        (a(f"/t/{tid}/signin/{r['id']}", (r["created"] or "").replace("T", " ")[:19]),
+         a(url(f"/t/{tid}/signins", user=r["upn"]), r["upn"]), a(url(f"/t/{tid}/signins", app=r["app"]), r["app"]),
+         a(url(f"/t/{tid}/signins", client=r["client_app"]), r["client_app"]) +
+         ("" if (r["client_app"] or "") in MODERN_CLIENTS else
+          f' <a href="{e(url(f"/t/{tid}/signins", legacy=1))}"><span class="sev Medium">legacy</span></a>'),
+         a(url(f"/t/{tid}/signins", country=r["country"]), ", ".join(x for x in (r["city"], r["country"]) if x)) if r["country"] else "—",
+         a(url(f"/t/{tid}/signins", ip=r["ip"]), r["ip"]),
+         a(url(f"/t/{tid}/signins", status="ok"), "Success") if r["error_code"] == 0 else
+         f'<a href="{e(url(f"/t/{tid}/signins", status="fail", user=r["upn"]))}"><span class="sev High">Failed</span></a> '
+         f'<span class="muted">{e(r["failure_reason"])}</span>',
+         a(f"/t/{tid}/signin/{r['id']}", r["ca_status"])) for r in rows], "No sign-ins.")
+
+
+def p_signins(tid, params):
+    where, args = ["tenant_id=?"], [tid]
+    hours = params.get("hours")
+    if hours and hours.isdigit():
+        where.append("created>=?")
+        args.append((utcnow() - dt.timedelta(hours=int(hours))).strftime("%Y-%m-%dT%H:%M:%S"))
+    for k, col in (("user", "upn"), ("app", "app"), ("country", "country"), ("client", "client_app"), ("ip", "ip")):
+        if params.get(k):
+            where.append(f"{col}=? COLLATE NOCASE")
+            args.append(params[k])
+    if params.get("day"):
+        where.append("substr(created,1,10)=?")
+        args.append(params["day"])
+    if params.get("notcountry"):
+        where.append("country<>? AND country<>''")
+        args.append(params["notcountry"])
+    if params.get("status") == "fail":
+        where.append("error_code<>0")
+    elif params.get("status") == "ok":
+        where.append("error_code=0")
+    if params.get("legacy"):
+        where.append("client_app NOT IN ('Browser','Mobile Apps and Desktop clients','')")
+    w = " AND ".join(where)
+    n = q1(f"SELECT COUNT(*) FROM signins WHERE {w}", *args)
+    pg = max(1, int(params.get("page", "1") or 1)) if str(params.get("page", "1")).isdigit() else 1
+    rows = q(f"SELECT * FROM signins WHERE {w} ORDER BY created DESC LIMIT ? OFFSET ?", *args, PAGE, (pg - 1) * PAGE)
+    base = f"/t/{tid}/signins"
+    keep = {k: v for k, v in params.items() if k != "page"}
+
+    def grp(col, key, lim=10):
+        return [(r["k"], r["n"]) for r in q(f"SELECT {col} k, COUNT(*) n FROM signins WHERE {w} GROUP BY 1 ORDER BY 2 DESC LIMIT {lim}", *args)]
+
+    def link(key):
+        return lambda v: url(base, **{**keep, key: v})
+    fails = q1(f"SELECT COUNT(*) FROM signins WHERE {w} AND error_code<>0", *args)
+    users = q1(f"SELECT COUNT(DISTINCT upn) FROM signins WHERE {w}", *args)
+    days = last_days()
+    sby = collections.defaultdict(dict)
+    for r in q(f"SELECT substr(created,1,10) d, CASE WHEN error_code=0 THEN 'Success' ELSE 'Failure' END k, COUNT(*) n "
+               f"FROM signins WHERE {w} GROUP BY 1,2", *args):
+        sby[r["d"]][r["k"]] = r["n"]
+    active = " · ".join(f"{e(k)} = {e(v)} ({a(url(base, **{x: y for x, y in keep.items() if x != k}), 'remove')})"
+                        for k, v in keep.items())
+    st = params.get("status")
+    pills = "".join(f'<a class="pill {"on" if st == k else ""}" href="{e(url(base, **{**keep, "status": k}))}">{v}</a>'
+                    for k, v in (("", "All"), ("ok", "Successful"), ("fail", "Failed")))
+    body = tabs(tid, "/signins") + pills + (f'<div class="card">Filters: {active}</div>' if active else "") + \
+        '<div class="tiles">' + tile("Sign-ins", f"{n:,}") + tile("Failed", f"{fails:,}", "", url(base, **{**keep, "status": "fail"})) + \
+        tile("Users", f"{users:,}") + "</div>" + \
+        '<div class="card"><b>Per day</b>' + stacked_days(sby, ["Success", "Failure"], days, link=lambda d, k: url(
+            base, **{**keep, "day": d, "status": "ok" if k == "Success" else "fail"})) + "</div>" + \
+        '<div class="grid2"><div><h2>By user</h2>' + barlist(grp("upn", "user"), link("user")) + \
+        '</div><div><h2>By country</h2>' + barlist(grp("country", "country"), link("country")) + \
+        '</div><div><h2>By app</h2>' + barlist(grp("app", "app"), link("app")) + \
+        '</div><div><h2>By client type</h2>' + barlist(grp("client_app", "client"), link("client")) + \
+        '</div><div><h2>Failure reasons</h2>' + barlist([(r["k"], r["n"]) for r in q(
+            f"SELECT failure_reason k, COUNT(*) n FROM signins WHERE {w} AND error_code<>0 GROUP BY 1 ORDER BY 2 DESC LIMIT 10", *args)],
+            lambda v: url(base, **{**keep, "status": "fail"})) + \
+        '</div><div><h2>By IP address</h2>' + barlist(grp("ip", "ip"), link("ip")) + "</div></div>" + \
+        "<h2>Sign-ins</h2>" + pager(base, keep, pg, n) + signin_table(tid, rows) + pager(base, keep, pg, n)
+    return page("Sign-ins", tcrumbs(tid, (base, "Sign-ins")) + ([(None, "Filtered")] if keep else []), body,
+                "Interactive sign-ins from Entra ID, last 7 days. Click any bar to filter; filters stack.")
+
+
+def p_signin(tid, sid):
+    r = q("SELECT * FROM signins WHERE tenant_id=? AND id=?", tid, sid)
+    if not r:
+        return None
+    r = r[0]
+    raw = json.loads(r["raw"])
+    ca = raw.get("appliedConditionalAccessPolicies") or []
+    kv = [("Time", when(r["created"])), ("User", a(url(f"/t/{tid}/signins", user=r["upn"]), r["upn"])),
+          ("App", e(r["app"])), ("Client type", e(r["client_app"])), ("IP", a(url(f"/t/{tid}/signins", ip=r["ip"]), r["ip"])),
+          ("Location", e(", ".join(x for x in (r["city"], (raw.get("location") or {}).get("state"), r["country"]) if x))),
+          ("Result", "Success" if r["error_code"] == 0 else f'Failed: {e(r["error_code"])} {e(r["failure_reason"])}'),
+          ("Conditional Access", e(r["ca_status"])), ("Risk during sign-in", e(r["risk_level"])),
+          ("Device", e(" / ".join(str(v) for v in ((raw.get("deviceDetail") or {}).get(k) for k in ("displayName", "operatingSystem", "browser")) if v)))]
+    cat = table(["Policy", "Result", "Controls"], [(a(f"/t/{tid}/ca/{c.get('id')}", c.get("displayName")), e(c.get("result")),
+                                                   e(", ".join(c.get("enforcedGrantControls") or []))) for c in ca], "No policies applied.")
+    body = tabs(tid, "/signins") + table(["Field", "Value"], kv).replace("<table>", '<table class="kv">') + \
+        "<h2>Conditional Access policies evaluated</h2>" + cat + "<h2>Raw record</h2><pre>" + e(json.dumps(raw, indent=2)) + "</pre>"
+    return page("Sign-in", tcrumbs(tid, (f"/t/{tid}/signins", "Sign-ins"), (url(f"/t/{tid}/signins", user=r["upn"]), r["upn"]),
+                                   (None, r["created"][:19])), body)
+
+
+def event_table(tid, rows):
+    return table(["Time", "Workload", "Operation", "User", "IP", "Result"], [
+        (a(f"/t/{tid}/event/{r['id']}", (r["creation_time"] or "").replace("T", " ")[:19]),
+         a(url(f"/t/{tid}/activity", workload=r["workload"]), r["workload"]),
+         a(url(f"/t/{tid}/events", workload=r["workload"], op=r["operation"]), r["operation"]),
+         a(url(f"/t/{tid}/events", user=r["user_id"]), r["user_id"]) if "user_id" in r.keys() else "",
+         a(url(f"/t/{tid}/events", ip=r["client_ip"]), r["client_ip"]) if r["client_ip"] else "—",
+         a(f"/t/{tid}/event/{r['id']}", r["result_status"]) if r["result_status"] else "—") for r in rows], "No events.")
+
+
+def p_activity(tid, params):
+    wl = params.get("workload")
+    base = f"/t/{tid}/activity"
+    days = last_days()
+    if not wl:
+        rows = [(r["workload"], r["n"]) for r in q("SELECT workload, COUNT(*) n FROM events WHERE tenant_id=? GROUP BY 1 ORDER BY 2 DESC", tid)]
+        by = collections.defaultdict(dict)
+        for r in q("SELECT substr(creation_time,1,10) d, workload, COUNT(*) n FROM events WHERE tenant_id=? AND creation_time>=? GROUP BY 1,2", tid, days[0]):
+            by[r["d"]][r["workload"]] = r["n"]
+        users = [(r["user_id"], r["n"]) for r in q("SELECT user_id, COUNT(*) n FROM events WHERE tenant_id=? GROUP BY 1 ORDER BY 2 DESC LIMIT 15", tid)]
+        body = tabs(tid, "/activity") + '<div class="card"><b>Audit events per day, by workload</b>' + \
+            stacked_days(by, [r[0] for r in rows], days, link=lambda d, k: url(f"/t/{tid}/events", workload=k, day=d)) + "</div>" + \
+            '<div class="grid2"><div><h2>Workloads</h2>' + barlist(rows, lambda v: url(base, workload=v)) + \
+            '</div><div><h2>Most active accounts</h2>' + barlist(users, lambda v: url(f"/t/{tid}/events", user=v)) + "</div></div>"
+        return page("Activity", tcrumbs(tid, (None, "Activity")), body,
+                    "Unified audit log from the Management Activity API. Pick a workload to see its operations.")
+    ops = [(r["operation"], r["n"]) for r in q("SELECT operation, COUNT(*) n FROM events WHERE tenant_id=? AND workload=? GROUP BY 1 ORDER BY 2 DESC", tid, wl)]
+    by = collections.defaultdict(dict)
+    top = [o for o, _ in ops[:6]]
+    for r in q("SELECT substr(creation_time,1,10) d, operation, COUNT(*) n FROM events WHERE tenant_id=? AND workload=? AND creation_time>=? GROUP BY 1,2",
+               tid, wl, days[0]):
+        k = r["operation"] if r["operation"] in top else "Other"
+        by[r["d"]][k] = by[r["d"]].get(k, 0) + r["n"]
+    body = tabs(tid, "/activity") + f'<div class="card"><b>{e(wl)} events per day, top operations</b>' + \
+        stacked_days(by, top + (["Other"] if len(ops) > 6 else []), days,
+                     link=lambda d, k: url(f"/t/{tid}/events", workload=wl, op=None if k == "Other" else k, day=d)) + \
+        "</div><h2>Operations</h2>" + \
+        barlist(ops, lambda v: url(f"/t/{tid}/events", workload=wl, op=v))
+    return page(wl, tcrumbs(tid, (base, "Activity"), (None, wl)), body, "Pick an operation to see each event.")
+
+
+def p_events(tid, params):
+    where, args = ["tenant_id=?"], [tid]
+    title = []
+    if params.get("ops") in EVENT_OPS:
+        label, cond = EVENT_OPS[params["ops"]]
+        where.append(cond)
+        title.append(label)
+    for k, col in (("workload", "workload"), ("op", "operation"), ("user", "user_id"), ("ip", "client_ip")):
+        if params.get(k):
+            where.append(f"{col}=? COLLATE NOCASE")
+            args.append(params[k])
+            title.append(params[k])
+    if params.get("day"):
+        where.append("substr(creation_time,1,10)=?")
+        args.append(params["day"])
+        title.append(params["day"])
+    w = " AND ".join(where)
+    n = q1(f"SELECT COUNT(*) FROM events WHERE {w}", *args)
+    pg = int(params["page"]) if str(params.get("page", "")).isdigit() and int(params["page"]) > 0 else 1
+    rows = q(f"SELECT id, creation_time, workload, operation, user_id, client_ip, result_status FROM events WHERE {w} "
+             f"ORDER BY creation_time DESC LIMIT ? OFFSET ?", *args, PAGE, (pg - 1) * PAGE)
+    base = f"/t/{tid}/events"
+    keep = {k: v for k, v in params.items() if k != "page"}
+    users = [(r["user_id"], r["n"]) for r in q(f"SELECT user_id, COUNT(*) n FROM events WHERE {w} GROUP BY 1 ORDER BY 2 DESC LIMIT 10", *args)]
+    ips = [(r["client_ip"], r["n"]) for r in q(f"SELECT client_ip, COUNT(*) n FROM events WHERE {w} GROUP BY 1 ORDER BY 2 DESC LIMIT 10", *args)]
+    dayrows = [(r["d"], r["n"]) for r in q(f"SELECT substr(creation_time,1,10) d, COUNT(*) n FROM events WHERE {w} GROUP BY 1 ORDER BY 1 DESC", *args)]
+    active = " · ".join(f"{e(k)} = {e(v)} ({a(url(base, **{x: y for x, y in keep.items() if x != k}), 'remove')})" for k, v in keep.items())
+    body = tabs(tid, "/activity") + (f'<div class="card">Filters: {active}</div>' if active else "") + \
+        '<div class="grid2"><div><h2>By account</h2>' + barlist(users, lambda v: url(base, **{**keep, "user": v})) + \
+        '</div><div><h2>By IP address</h2>' + barlist(ips, lambda v: url(base, **{**keep, "ip": v})) + \
+        '</div><div><h2>By day</h2>' + barlist(dayrows, lambda v: url(base, **{**keep, "day": v})) + "</div></div>" + \
+        f"<h2>Events ({n:,})</h2>" + pager(base, keep, pg, n) + event_table(tid, rows) + pager(base, keep, pg, n)
+    crumbs = [(f"/t/{tid}/activity", "Activity")]
+    if params.get("workload"):
+        crumbs.append((url(f"/t/{tid}/activity", workload=params["workload"]), params["workload"]))
+    return page(" · ".join(title) or "All audit events", tcrumbs(tid, *crumbs, (None, params.get("op") or "Events")), body,
+                "Click any bar to narrow further, or an event time to see the full record.")
+
+
+def p_event(tid, eid):
+    r = q("SELECT * FROM events WHERE tenant_id=? AND id=?", tid, eid)
+    if not r:
+        return None
+    r = r[0]
+    raw = json.loads(r["raw"])
+    kv = [("Time", when(r["creation_time"])), ("Workload", a(url(f"/t/{tid}/activity", workload=r["workload"]), r["workload"])),
+          ("Operation", a(url(f"/t/{tid}/events", workload=r["workload"], op=r["operation"]), r["operation"])),
+          ("User", a(url(f"/t/{tid}/events", user=r["user_id"]), r["user_id"])),
+          ("Client IP", a(url(f"/t/{tid}/events", ip=r["client_ip"]), r["client_ip"]) if r["client_ip"] else "—"),
+          ("Result", e(r["result_status"])), ("Feed", e(r["content_type"])), ("Record type", e(r["record_type"])),
+          ("Record ID", e(r["id"]))]
+    params = raw.get("Parameters") or []
+    ptab = table(["Parameter", "Value"], [(e(x.get("Name")), e(x.get("Value"))) for x in params]) if params else ""
+    body = tabs(tid, "/activity") + table(["Field", "Value"], kv).replace("<table>", '<table class="kv">') + \
+        (f"<h2>Parameters</h2>{ptab}" if ptab else "") + "<h2>Raw record</h2><pre>" + e(json.dumps(raw, indent=2)) + "</pre>"
+    return page(r["operation"], tcrumbs(tid, (f"/t/{tid}/activity", "Activity"),
+                                        (url(f"/t/{tid}/activity", workload=r["workload"]), r["workload"]),
+                                        (url(f"/t/{tid}/events", workload=r["workload"], op=r["operation"]), r["operation"]),
+                                        (None, (r["creation_time"] or "")[:19])), body)
+
+
+def p_roles(tid):
+    p = posture(tid)
+    users = {u["id"]: u for u in p["users"]}
+    rows = []
+    for r in sorted(p["roles"], key=lambda r: -len(r.get("members", []))):
+        mem = r.get("members", [])
+        nomfa = [m for m in mem if m["id"] in users and not users[m["id"]]["_mfa_ok"]]
+        rl = url(f"/t/{tid}/role", name=r["displayName"])
+        rows.append((a(rl, r["displayName"]), a(rl, len(mem)),
+                     f'<a href="{e(url(f"/t/{tid}/users", f="admins_nomfa"))}"><span class="sev High">{len(nomfa)}</span></a>' if nomfa else "0",
+                     e(strip_tags(r.get("description")))))
+    return page("Admin roles", tcrumbs(tid, (None, "Admin roles")),
+                tabs(tid, "/roles") + table(["Role", "Members#", "Without MFA#", "Description"], rows),
+                "Directory roles with at least one member.")
+
+
+def p_role(tid, params):
+    p = posture(tid)
+    r = next((x for x in p["roles"] if x["displayName"] == params.get("name")), None)
+    if not r:
+        return None
+    users = {u["id"]: u for u in p["users"]}
+    rows = []
+    for m in r.get("members", []):
+        u = users.get(m["id"])
+        rows.append((a(f"/t/{tid}/user/{m['id']}", m.get("displayName")) if u else e(m.get("displayName")),
+                     e(m.get("userPrincipalName") or "(service principal or group)"),
+                     ("Yes" if u["_mfa_ok"] else '<span class="sev High">No</span>') if u else "—",
+                     when(u["_last"]) if u else "—", e(", ".join(x for x in u["_roles"] if x != r["displayName"])) if u else ""))
+    body = tabs(tid, "/roles") + f'<div class="card">{e(strip_tags(r.get("description")))}</div>' + \
+        table(["Member", "Sign-in name", "MFA", "Last sign-in", "Other roles"], rows)
+    return page(r["displayName"], tcrumbs(tid, (f"/t/{tid}/roles", "Admin roles"), (None, r["displayName"])), body)
+
+
+CA_STATE = {"enabled": "On", "disabled": "Off", "enabledForReportingButNotEnforced": "Report-only"}
+
+
+def p_ca(tid, params):
+    p = posture(tid)
+    sd = p["security_defaults"]
+    pol = p["ca"]
+    if params.get("state") == "report":
+        pol = [x for x in pol if x.get("state") == "enabledForReportingButNotEnforced"]
+    since7 = (utcnow() - dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S")
+    rows = []
+    for x in sorted(pol, key=lambda x: (x.get("state") != "enabled", x.get("displayName") or "")):
+        g = (x.get("grantControls") or {})
+        hits = q1("SELECT COUNT(*) FROM signins WHERE tenant_id=? AND created>=? AND raw LIKE ?", tid, since7, f'%{x["id"]}%')
+        cl = f"/t/{tid}/ca/{x['id']}"
+        rows.append((a(cl, x.get("displayName")), a(cl, CA_STATE.get(x.get("state"), x.get("state"))),
+                     e(", ".join(g.get("builtInControls") or [])) or ("Block" if "block" in (g.get("builtInControls") or []) else "—"),
+                     e(ca_scope(x)), a(cl, f"{hits:,}"), when(x.get("modifiedDateTime") or x.get("createdDateTime"))))
+    sdline = f'Security defaults: <b>{"On" if isinstance(sd, dict) and sd.get("isEnabled") else "Off"}</b>'
+    return page("Conditional Access", tcrumbs(tid, (None, "Conditional Access")),
+                tabs(tid, "/ca") + f'<div class="card">{sdline}</div>' +
+                table(["Policy", "State", "Grant controls", "Applies to", "Sign-ins evaluated (7d)#", "Last changed"], rows),
+                "Policies from Entra ID. Click one for its full definition and the sign-ins it touched.")
+
+
+def ca_scope(x):
+    c = (x.get("conditions") or {})
+    u = c.get("users") or {}
+    ap = c.get("applications") or {}
+    who = ", ".join(u.get("includeUsers") or []) or (f"{len(u.get('includeGroups') or [])} group(s)" if u.get("includeGroups") else "") \
+        or (f"{len(u.get('includeRoles') or [])} role(s)" if u.get("includeRoles") else "")
+    apps = ", ".join(ap.get("includeApplications") or [])
+    return f"Users: {who or '—'}; apps: {apps or '—'}"
+
+
+def p_ca_one(tid, pid):
+    p = posture(tid)
+    x = next((y for y in p["ca"] if y["id"] == pid), None)
+    if not x:
+        return None
+    since7 = (utcnow() - dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S")
+    sis = q("SELECT * FROM signins WHERE tenant_id=? AND created>=? AND raw LIKE ? ORDER BY created DESC LIMIT 50", tid, since7, f'%{pid}%')
+    results = collections.Counter()
+    for s in sis:
+        for c in json.loads(s["raw"]).get("appliedConditionalAccessPolicies") or []:
+            if c.get("id") == pid:
+                results[c.get("result")] += 1
+    body = tabs(tid, "/ca") + '<div class="tiles">' + tile("State", CA_STATE.get(x.get("state"), x.get("state"))) + \
+        "".join(tile(f"Result: {k}", n, "last 50 sign-ins") for k, n in results.items()) + "</div>" + \
+        f'<div class="card">{e(ca_scope(x))}</div><h2>Recent sign-ins evaluated by this policy</h2>' + signin_table(tid, sis) + \
+        "<h2>Full definition</h2><pre>" + e(json.dumps(x, indent=2)) + "</pre>"
+    return page(x.get("displayName"), tcrumbs(tid, (f"/t/{tid}/ca", "Conditional Access"), (None, x.get("displayName"))), body)
+
+
+def p_licenses(tid):
+    p = posture(tid)
+    rows = []
+    for s in sorted(p["skus"].values(), key=lambda s: -s.get("consumedUnits", 0)):
+        en = (s.get("prepaidUnits") or {}).get("enabled", 0)
+        ll = f"/t/{tid}/license/{s['skuId']}"
+        rows.append((a(ll, s["skuPartNumber"]), a(ll, f"{en:,}"), a(ll, f"{s.get('consumedUnits', 0):,}"),
+                     f"{max(0, en - s.get('consumedUnits', 0)):,}", e(s.get("capabilityStatus")), f"{len(s.get('servicePlans') or [])}"))
+    return page("Licenses", tcrumbs(tid, (None, "Licenses")),
+                tabs(tid, "/licenses") + table(["License", "Purchased#", "Assigned#", "Unassigned#", "Status", "Service plans#"], rows))
+
+
+def p_license(tid, sku):
+    p = posture(tid)
+    s = p["skus"].get(sku)
+    if not s:
+        return None
+    holders = [u for u in p["users"] if any(l["skuId"] == sku for l in u.get("assignedLicenses", []))]
+    urows = [(a(f"/t/{tid}/user/{u['id']}", u.get("displayName")), e(u.get("userPrincipalName")),
+              "Enabled" if u.get("accountEnabled") else '<span class="sev Medium">Disabled</span>', when(u["_last"]),
+              '<span class="sev Low">stale</span>' if u["_stale"] else "") for u in sorted(holders, key=lambda u: u.get("displayName") or "")]
+    prow = [(e(sp.get("servicePlanName")), e(sp.get("provisioningStatus")), e(sp.get("appliesTo"))) for sp in s.get("servicePlans") or []]
+    body = tabs(tid, "/licenses") + f"<h2>Assigned to ({len(holders)})</h2>" + table(["User", "Sign-in name", "State", "Last sign-in", ""], urows) + \
+        f"<h2>Service plans ({len(prow)})</h2>" + table(["Plan", "Status", "Applies to"], prow)
+    return page(s["skuPartNumber"], tcrumbs(tid, (f"/t/{tid}/licenses", "Licenses"), (None, s["skuPartNumber"])), body)
+
+
+def p_score(tid, params):
+    p = posture(tid)
+    sc = p["score"]
+    if not sc:
+        return page("Secure Score", tcrumbs(tid, (None, "Secure Score")), tabs(tid, "/score") + '<div class="card muted">No Secure Score yet.</div>')
+    prof = {c["id"]: c for c in snap(tid, "score_controls")[0]}
+    cat = params.get("cat")
+    rows = []
+    for cs in sc.get("controlScores") or []:
+        pr = prof.get(cs["controlName"], {})
+        mx = pr.get("maxScore") or 0
+        got = cs.get("score") or 0
+        if pr.get("deprecated") or (cat and cs.get("controlCategory") != cat):
+            continue
+        rows.append((mx - got, cs, pr, mx, got))
+    rows.sort(key=lambda r: -r[0])
+    cats = collections.Counter()
+    gaps = collections.Counter()
+    for cs in sc.get("controlScores") or []:
+        pr = prof.get(cs["controlName"], {})
+        cats[cs.get("controlCategory")] += cs.get("score") or 0
+        gaps[cs.get("controlCategory")] += (pr.get("maxScore") or 0) - (cs.get("score") or 0)
+    hist = sorted(p["scores"], key=lambda s: s["createdDateTime"])
+    hrow = " → ".join(f'{s["createdDateTime"][5:10]}: {pct(s["currentScore"], s["maxScore"])}%' for s in hist[-8:])
+    catpills = '<a class="pill %s" href="%s">All</a>' % ("" if cat else "on", e(f"/t/{tid}/score")) + "".join(
+        f'<a class="pill {"on" if c == cat else ""}" href="{e(url(f"/t/{tid}/score", cat=c))}">{e(c)} ({gaps[c]:.0f} pts open)</a>' for c in cats)
+    body = tabs(tid, "/score") + '<div class="tiles">' + tile("Secure Score", f"{pct(sc['currentScore'], sc['maxScore'])}%",
+                                                              f"{sc['currentScore']:.1f} of {sc['maxScore']:.1f}") + \
+        tile("Licensed users", sc.get("licensedUserCount")) + tile("Points available", f"{sc['maxScore'] - sc['currentScore']:.0f}") + "</div>" + \
+        f'<div class="card"><b>Trend</b> <span class="muted">{e(hrow)}</span></div>' + catpills + \
+        "<h2>Improvement actions, biggest gain first</h2>" + table(
+            ["Action", "Category", "Points open#", "Score#", "User impact", "Cost", "Status"],
+            [(a(f"/t/{tid}/score/{cs['controlName']}", pr.get("title") or cs["controlName"]),
+              a(url(f"/t/{tid}/score", cat=cs.get("controlCategory")), cs.get("controlCategory")),
+              f"{gap:.1f}", f"{got:.1f} / {mx:.0f}", e(pr.get("userImpact")), e(pr.get("implementationCost")),
+              e(cs.get("implementationStatus") and strip_tags(cs["implementationStatus"])[:80])) for gap, cs, pr, mx, got in rows])
+    return page("Secure Score", tcrumbs(tid, (None, "Secure Score")), body, f"Microsoft Secure Score as of {e(sc['createdDateTime'][:10])}.")
+
+
+def p_score_one(tid, name):
+    p = posture(tid)
+    sc = p["score"] or {}
+    cs = next((c for c in sc.get("controlScores") or [] if c["controlName"] == name), None)
+    pr = next((c for c in snap(tid, "score_controls")[0] if c["id"] == name), None)
+    if not cs and not pr:
+        return None
+    pr = pr or {}
+    cs = cs or {}
+    kv = [("Category", e(cs.get("controlCategory") or pr.get("controlCategory"))),
+          ("Score", f"{cs.get('score', 0):.1f} of {pr.get('maxScore', 0):.0f}"),
+          ("Status", e(strip_tags(cs.get("implementationStatus")))), ("User impact", e(pr.get("userImpact"))),
+          ("Implementation cost", e(pr.get("implementationCost"))), ("Tier", e(pr.get("tier"))),
+          ("Threats", e(", ".join(pr.get("threats") or []))),
+          ("Fix it in", a(pr.get("actionUrl"), "Microsoft admin portal ›") if pr.get("actionUrl") else "—")]
+    body = tabs(tid, "/score") + table(["Field", "Value"], kv).replace("<table>", '<table class="kv">') + \
+        f'<h2>What to do</h2><div class="card">{e(strip_tags(pr.get("remediation")))}</div>' + \
+        f'<h2>Effect on users</h2><div class="card">{e(strip_tags(pr.get("remediationImpact")))}</div>' + \
+        "<h2>Raw data</h2><pre>" + e(json.dumps({"score": cs, "profile": pr}, indent=2)) + "</pre>"
+    return page(pr.get("title") or name, tcrumbs(tid, (f"/t/{tid}/score", "Secure Score"), (None, pr.get("title") or name)), body)
+
+
+def p_health(_):
+    runs = q("SELECT r.*, t.name FROM runs r LEFT JOIN tenants t USING(tenant_id) ORDER BY started DESC LIMIT 50")
+    cur = q("SELECT c.*, t.name FROM cursor c LEFT JOIN tenants t USING(tenant_id) ORDER BY 1, 2")
+    snaps = q("SELECT s.tenant_id, s.kind, s.taken, s.ok, t.name FROM snapshots s LEFT JOIN tenants t USING(tenant_id) ORDER BY 1, 2")
+    body = "<h2>Audit feed cursors</h2>" + table(["Tenant", "Feed", "Collected up to", ""], [
+        (a(f'/t/{r["tenant_id"]}', r["name"] or r["tenant_id"]), e(r["content_type"]), when(r["last_end"]), e(ago(r["last_end"]))) for r in cur]) + \
+        "<h2>Posture snapshot</h2>" + table(["Tenant", "Data", "Taken", "State"], [
+            (a(f'/t/{r["tenant_id"]}', r["name"] or r["tenant_id"]), e(r["kind"]), e(ago(r["taken"])), "OK" if r["ok"] else '<span class="sev Medium">stale</span>') for r in snaps]) + \
+        "<h2>Recent runs</h2>" + table(["Tenant", "Started", "Took", "New blobs#", "New events#", "New sign-ins#", "Snapshot", "Result"], [
+            (a(f'/t/{r["tenant_id"]}', r["name"] or r["tenant_id"]), when(r["started"]), f'{int((parse(r["finished"]) - parse(r["started"])).total_seconds())} s',
+             f'{r["blobs_new"]:,}', f'{r["events_new"]:,}', f'{r["signins_new"]:,}', "yes" if r["snapshot"] else "",
+             "OK" if r["ok"] else f'<span class="sev High">Error</span> <span class="muted">{e(r["error"])}</span>') for r in runs])
+    totals = '<div class="tiles">' + tile("Audit events stored", f'{q1("SELECT COUNT(*) FROM events"):,}') + \
+        tile("Sign-ins stored", f'{q1("SELECT COUNT(*) FROM signins"):,}') + tile("Audit blobs", f'{q1("SELECT COUNT(*) FROM blobs"):,}') + \
+        tile("Last run", ago(q1("SELECT MAX(finished) FROM runs"))) + "</div>"
+    return page("Collector health", [("/", "All tenants"), (None, "Collector health")], totals + body,
+                "The collector runs every 15 minutes. Microsoft keeps audit feed content for 7 days.")
+
+
+# ---------------------------------------------------------------- routing
+TID = r"([0-9a-f-]{36})"
+ROUTES = [
+    (r"/", lambda m, p: p_fleet(p)),
+    (r"/health", lambda m, p: p_health(p)),
+    (r"/findings", lambda m, p: p_all_findings(p)),
+    (rf"/t/{TID}", lambda m, p: p_tenant(m[1])),
+    (rf"/t/{TID}/findings", lambda m, p: p_findings(m[1])),
+    (rf"/t/{TID}/users", lambda m, p: p_users(m[1], p)),
+    (rf"/t/{TID}/user/([0-9a-f-]{{36}})", lambda m, p: p_user(m[1], m[2])),
+    (rf"/t/{TID}/signins", lambda m, p: p_signins(m[1], p)),
+    (rf"/t/{TID}/signin/([0-9a-f-]{{36}})", lambda m, p: p_signin(m[1], m[2])),
+    (rf"/t/{TID}/activity", lambda m, p: p_activity(m[1], p)),
+    (rf"/t/{TID}/events", lambda m, p: p_events(m[1], p)),
+    (rf"/t/{TID}/event/([0-9A-Za-z-]{{1,80}})", lambda m, p: p_event(m[1], m[2])),
+    (rf"/t/{TID}/roles", lambda m, p: p_roles(m[1])),
+    (rf"/t/{TID}/role", lambda m, p: p_role(m[1], p)),
+    (rf"/t/{TID}/ca", lambda m, p: p_ca(m[1], p)),
+    (rf"/t/{TID}/ca/([0-9a-f-]{{36}})", lambda m, p: p_ca_one(m[1], m[2])),
+    (rf"/t/{TID}/licenses", lambda m, p: p_licenses(m[1])),
+    (rf"/t/{TID}/license/([0-9a-f-]{{36}})", lambda m, p: p_license(m[1], m[2])),
+    (rf"/t/{TID}/score", lambda m, p: p_score(m[1], p)),
+    (rf"/t/{TID}/score/([A-Za-z0-9_.-]{{1,120}})", lambda m, p: p_score_one(m[1], m[2])),
+]
+ROUTES = [(re.compile(r + "$"), f) for r, f in ROUTES]
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "m365tool-dev"
+
+    def send(self, code, body, ctype="text/html; charset=utf-8"):
+        b = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:")
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        u = urllib.parse.urlsplit(self.path)
+        if u.path == "/static/nav.js":
+            return self.send(200, NAV_JS, "application/javascript; charset=utf-8")
+        params = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+        path = u.path.rstrip("/") or "/"
+        for rx, fn in ROUTES:
+            m = rx.match(path)
+            if m:
+                try:
+                    if m.lastindex and m[1] and not q1("SELECT 1 FROM tenants WHERE tenant_id=?", m[1]):
+                        return self.send(404, page("Not found", [("/", "All tenants")], "Unknown tenant."))
+                    out = fn(m, params)
+                except Exception as ex:
+                    self.log_error("error on %s: %r", path, ex)
+                    return self.send(500, page("Error", [("/", "All tenants")], f"<pre>{e(repr(ex))}</pre>"))
+                if out is None:
+                    return self.send(404, page("Not found", [("/", "All tenants")], "That item is not in the latest data."))
+                return self.send(200, out)
+        self.send(404, page("Not found", [("/", "All tenants")], "No such page."))
+
+    def log_message(self, fmt, *args):
+        sys.stdout.write("%s %s\n" % (self.address_string(), fmt % args))
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    print(f"m365tool dashboard on http://{HOST}:{PORT}", flush=True)
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

@@ -1,0 +1,18 @@
+[Unit]
+Description=m365tool collector (audit feeds, sign-ins, posture; read-only)
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/srv/m365tool /data
+
+[Service]
+Type=oneshot
+User=deploy
+Group=deploy
+WorkingDirectory=/srv/m365tool/app
+ExecStart=/usr/bin/python3 /srv/m365tool/app/collector.py run
+TimeoutStartSec=50min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/srv/m365tool/state /srv/m365tool/raw

@@ -1,0 +1,20 @@
+[Unit]
+Description=m365tool dashboard (read-only, 127.0.0.1:8443)
+After=network.target
+RequiresMountsFor=/srv/m365tool /data
+
+[Service]
+User=deploy
+Group=deploy
+WorkingDirectory=/srv/m365tool/app
+ExecStart=/usr/bin/python3 /srv/m365tool/app/dashboard.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/srv/m365tool/state
+
+[Install]
+WantedBy=multi-user.target
