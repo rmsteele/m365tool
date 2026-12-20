@@ -72,6 +72,23 @@ Single-tenant app, certificate credential, application permissions (all read-onl
 `Directory.Read.All`, `AuditLog.Read.All`, `Policy.Read.All`, `Reports.Read.All`, `SecurityEvents.Read.All`;
 Office 365 Management APIs `ActivityFeed.Read`. Admin consent granted by the tenant's admin.
 
+## Settings and alert email (`settings.py`, `mailsend.py`)
+
+The dashboard's Settings page (`/settings`) is the only place that changes anything, and it changes only m365tool's own
+files (`config/alerts.env`, `config/email-oauth.json`, both mode 600 on the encrypted disk), never a tenant. Forms need a
+per-start token, must come from the dashboard's own origin, and every request must use the tunnel's host name
+(`localhost:8443`), which blocks other web sites and DNS-rebinding tricks. Saved passwords are never shown again.
+
+Email methods, chosen on the page:
+- **SMTP relay**: any SMTP server or relay the VM can reach (for example SMTPRelay365), STARTTLS, TLS or none, optional sign-in.
+- **Microsoft 365 (OAuth)**: one multi-tenant public-client app registration made once by the MSP (delegated `Mail.Send`,
+  `offline_access`, redirect `http://localhost:8443/settings/oauth/callback`, no secret). Each tenant then only clicks
+  "Sign in with Microsoft" and accepts Microsoft's consent page with the mailbox that should send. Mail goes out through
+  Graph `sendMail` from that mailbox only. Disconnect deletes the stored token.
+
+High and Critical alerts, and test emails, are marked High importance (Graph `importance: high`, or the Importance and
+X-Priority headers over SMTP).
+
 ## Mail threats (`mailrules.py`)
 
 Each collector pass reads new audit records for inbox rules (New-/Set-/Enable-/Remove-/Disable-InboxRule and

@@ -4,7 +4,7 @@
 Levels: all tenants -> one tenant -> category -> item -> raw record.
 Listens on 127.0.0.1 only; reach it through an SSH tunnel.
 """
-import collections, datetime as dt, html, json, re, sys, threading, urllib.parse
+import collections, datetime as dt, hmac, html, json, re, secrets, sys, threading, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from m365lib import db, parse, utcnow
 
@@ -84,7 +84,7 @@ CSS = """
 --crit:#b42318;--high:#d92d20;--med:#dc6803;--low:#1570ef;--info:#667085;--ok:#079455}
 *{box-sizing:border-box}body{margin:0;font:14px/1.45 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
 background:var(--bg);color:var(--ink)}a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
-header{background:#101828;color:#fff;padding:10px 24px;display:flex;gap:24px;align-items:center}
+header{background:#101828;color:#fff;padding:10px 24px;display:flex;flex-wrap:wrap;gap:6px 20px;align-items:center}header a,header b{white-space:nowrap}
 header b{font-size:15px}header a{color:#d0d5dd}header .sp{flex:1}
 .crumbs{padding:12px 24px 0;color:var(--muted)}.crumbs a{color:var(--muted)}.crumbs span{margin:0 6px}
 main{padding:12px 24px 40px;max-width:1400px}h1{font-size:22px;margin:4px 0 4px}h2{font-size:16px;margin:24px 0 8px}
@@ -120,6 +120,14 @@ animation:mtflash 1.2s ease-in-out infinite}.mtalert[hidden]{display:none}.mtale
 @media(prefers-reduced-motion:reduce){.mtalert{animation:none;outline:4px solid #fda29b;outline-offset:-4px}}
 .badge{display:inline-block;min-width:18px;text-align:center;border-radius:9px;padding:0 6px;margin-left:4px;font-size:12px;
 font-weight:700;background:#d92d20;color:#fff}ul.why{margin:0;padding-left:18px}
+form.set label{display:block;font-weight:600;margin:10px 0 3px}form.set .hint{color:var(--muted);font-size:12px;font-weight:400}
+form.set input[type=text],form.set input[type=password],form.set input[type=email],form.set select{width:100%;max-width:520px;
+padding:6px 8px;border:1px solid var(--line);border-radius:6px;font:inherit;background:#fff}
+form.set fieldset{border:1px solid var(--line);border-radius:8px;padding:6px 14px 14px;margin:12px 0}
+form.set legend{font-weight:650;padding:0 6px}.btn{font:inherit;padding:6px 14px;border-radius:6px;border:1px solid var(--accent);
+background:var(--accent);color:#fff;cursor:pointer;margin:12px 8px 0 0}.btn.sec{background:#fff;color:var(--accent)}
+.msg{padding:10px 14px;border-radius:8px;margin-bottom:12px}.msg.ok{background:#dcfae6;color:#05603a}.msg.bad{background:#fee4e2;color:#912018}
+.radio{display:block;margin:4px 0}.radio input{margin-right:6px}form.inline{display:inline}
 .titlebar{display:flex;align-items:center;gap:12px}.back{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:8px;border:1px solid var(--line);background:var(--card);font-size:20px;color:var(--ink)}.back:hover{border-color:var(--accent);text-decoration:none}svg a rect:hover{opacity:.75}.pager{margin:10px 0}.pager a{margin-right:12px}
 """
 
@@ -236,8 +244,8 @@ def page(title, crumbs, body, sub=""):
     badge = f'<span class="badge">{mts["count"]}</span>' if mts["count"] else ""
     return f"""<!doctype html><html><head><meta charset="utf-8"><title>{e(title)} · m365tool</title>
 <meta name="viewport" content="width=device-width,initial-scale=1"><style>{CSS}</style></head><body>
-<header><b>m365tool</b><a href="/">All tenants</a><a href="/findings">All findings</a><a href="/mail-threats">Mail threats{badge}</a><a href="/reports">Reports</a><a href="/alerts">Alerts</a><a href="/health">Collector health</a>
-<span class="sp"></span><span class="muted">dev · read-only · times UTC · Esc = back</span></header>
+<header><b>m365tool</b><a href="/">All tenants</a><a href="/findings">All findings</a><a href="/mail-threats">Mail threats{badge}</a><a href="/reports">Reports</a><a href="/alerts">Alerts</a><a href="/health">Collector health</a><a href="/settings">Settings</a>
+<span class="sp"></span><span class="muted">dev · tenant read-only · times UTC · Esc = back</span></header>
 {mail_banner(mts)}<div class="crumbs">{cr}</div><main><div class="titlebar">{back}<h1>{e(title)}</h1></div>
 {f'<div class="sub">{sub}</div>' if sub else ''}{body}</main><script src="/static/nav.js"></script></body></html>"""
 
@@ -1184,6 +1192,177 @@ def p_mail_threat(tid, mid):
                 f"{threat_label(t)} on {t['mailbox']}")
 
 
+# ---------------------------------------------------------------- settings (the only pages that change anything,
+# and only m365tool's own config files: never the tenant)
+import alerts as AL, mailsend, settings as ST
+
+CSRF_KEY = secrets.token_bytes(32)          # new on every restart; old forms then just ask to reload
+ALLOWED = {"localhost:8443", "127.0.0.1:8443"}
+MSGS, MSG_LOCK = {}, threading.Lock()
+EMAIL_RX = re.compile(r"^[^@\s,;<>]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+GUID_RX = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+HOST_RX = re.compile(r"^[A-Za-z0-9.-]{1,253}$|^\[?[0-9A-Fa-f:.]{2,45}\]?$")
+
+
+def csrf():
+    return hmac.new(CSRF_KEY, b"settings", "sha256").hexdigest()
+
+
+def note(ok, text):
+    k = secrets.token_urlsafe(8)
+    with MSG_LOCK:
+        if len(MSGS) > 50:
+            MSGS.clear()
+        MSGS[k] = (ok, text)
+    return "/settings?m=" + k
+
+
+def hidden():
+    return f'<input type="hidden" name="csrf" value="{csrf()}">'
+
+
+def p_settings(params):
+    c = ST.load()
+    m = MSGS.get(params.get("m", ""))
+    msg = f'<div class="msg {"ok" if m[0] else "bad"}">{e(m[1])}</div>' if m else ""
+    st = mailsend.status()
+    meth = c.get("EMAIL_METHOD") or "off"
+    chans = AL.channels(c)
+
+    def inp(k, label, hint="", typ="text", ph=""):
+        if k in ST.SECRET:
+            ph = "saved; leave blank to keep it" if c.get(k) else ph
+            val = ""
+        else:
+            val = c.get(k, "")
+        return (f'<label for="{k}">{e(label)} <span class="hint">{e(hint)}</span></label>'
+                f'<input id="{k}" name="{k}" type="{typ}" value="{e(val)}" placeholder="{e(ph)}" autocomplete="off">')
+
+    def radio(k, v, label, cur):
+        return f'<label class="radio"><input type="radio" name="{k}" value="{v}" {"checked" if cur == v else ""}>{e(label)}</label>'
+
+    sev = "".join(f'<option {"selected" if c.get("ALERT_MIN_SEVERITY") == x else ""}>{x}</option>' for x in ("Critical", "High", "Medium", "Low"))
+    secs = "".join(f'<option value="{v}" {"selected" if c.get("SMTP_SECURITY") == v else ""}>{e(l)}</option>'
+                   for v, l in (("starttls", "STARTTLS (usually port 587)"), ("tls", "TLS from the start (usually port 465)"),
+                                ("none", "None (only inside a trusted network)")))
+    conn_state = (f'Connected: alerts are sent from <b>{e(st.get("account"))}</b> (since {e((st.get("connected_at") or "")[:16].replace("T", " "))} UTC).'
+                  if st.get("refresh_token") else "No mailbox connected yet.")
+    status_line = ("Email alerts are <b>on</b> (" + ("SMTP relay" if meth == "relay" else "Microsoft 365") + ")."
+                   if "email" in chans else "Email alerts are <b>off</b> or not complete yet. Alerts wait on the Alerts page until a channel works.")
+    pending = q1("SELECT COUNT(*) FROM alerts WHERE notify=1 AND delivered_at IS NULL") if q1(
+        "SELECT 1 FROM sqlite_master WHERE name='alerts'") else 0
+    form = f'''<form class="set" method="post" action="/settings/email">{hidden()}
+<div class="card">{status_line} {f"{pending} alert(s) are waiting and will be sent on the next collector run." if pending else ""}</div>
+<fieldset><legend>Email alerts</legend>
+{radio("EMAIL_METHOD", "off", "Off", meth)}
+{radio("EMAIL_METHOD", "relay", "SMTP relay or mail server (for example SMTPRelay365)", meth)}
+{radio("EMAIL_METHOD", "oauth", "Microsoft 365 mailbox, signed in with Microsoft (OAuth)", meth)}
+{inp("SMTP_TO", "Send alerts to", "one or more addresses, separated by commas", "text", "operator@example.com")}
+<label for="sev">Send alerts at or above</label><select id="sev" name="ALERT_MIN_SEVERITY">{sev}</select>
+</fieldset>
+<fieldset><legend>SMTP relay settings</legend>
+{inp("SMTP_HOST", "Host", "name or IP address the VM can reach")}
+{inp("SMTP_PORT", "Port")}
+<label for="secu">Connection security</label><select id="secu" name="SMTP_SECURITY">{secs}</select>
+{inp("SMTP_USER", "User name", "leave blank if the relay does not ask for one")}
+{inp("SMTP_PASSWORD", "Password", "stored on the VM's encrypted disk; never shown again", "password")}
+<label class="radio"><input type="checkbox" name="SMTP_PASSWORD_CLEAR" value="1">Remove the saved password</label>
+{inp("SMTP_FROM", "From address", "", "text", "m365tool@example.com")}
+</fieldset>
+<fieldset><legend>Microsoft 365 (OAuth)</legend>
+{inp("OAUTH_CLIENT_ID", "App (client) ID", "of the m365tool mail app registration", "text", "00000000-0000-0000-0000-000000000000")}
+<p class="muted">{conn_state} Save first, then use "Sign in with Microsoft" below.</p>
+</fieldset>
+<button class="btn" type="submit">Save</button></form>
+<form class="inline" method="post" action="/settings/email/test">{hidden()}<button class="btn sec" type="submit">Send test email</button></form>
+<form class="inline" method="post" action="/settings/oauth/start">{hidden()}<button class="btn sec" type="submit">Sign in with Microsoft</button></form>
+{f'<form class="inline" method="post" action="/settings/oauth/disconnect">{hidden()}<button class="btn sec" type="submit">Disconnect mailbox</button></form>' if st.get("refresh_token") else ""}
+<details class="card" style="margin-top:16px"><summary><b>Setting up the Microsoft 365 option (once)</b></summary><ol>
+<li>Entra admin center &gt; App registrations &gt; New registration. Name: <code>m365tool mail</code>. Supported account types:
+<b>Accounts in any organizational directory</b> (so each client tenant only has to consent).</li>
+<li>Redirect URI: platform <b>Public client/native (mobile &amp; desktop)</b>, value
+<code>{e(mailsend.redirect_uri(c))}</code>. Register.</li>
+<li>API permissions &gt; Add &gt; Microsoft Graph &gt; <b>Delegated</b>: <code>Mail.Send</code> and <code>offline_access</code>
+(<code>User.Read</code> is already there). No application permissions, no secret, no certificate.</li>
+<li>Copy the Application (client) ID into the field above and Save.</li>
+<li>Click <b>Sign in with Microsoft</b> and sign in as the mailbox that should send the alerts (a dedicated one such as
+alerts@ is best). Microsoft shows its consent page; accept it. That is the only step a client tenant needs.</li></ol>
+<p class="muted">m365tool can then send only as that one mailbox. To stop it, click Disconnect here, or remove the app under
+Enterprise applications in that tenant.</p></details>'''
+    return page("Settings", [("/", "All tenants"), (None, "Settings")], msg + form,
+                "Changes here affect m365tool only. Nothing is ever written to a tenant.")
+
+
+def save_email(f):
+    up = {}
+    meth = f.get("EMAIL_METHOD", "off")
+    if meth not in ("off", "relay", "oauth"):
+        return False, "Choose an email method."
+    up["EMAIL_METHOD"] = meth
+    to = [x.strip() for x in f.get("SMTP_TO", "").replace(";", ",").split(",") if x.strip()]
+    bad = [x for x in to if not EMAIL_RX.match(x)]
+    if bad:
+        return False, f"Not an email address: {', '.join(bad)}"
+    up["SMTP_TO"] = ", ".join(to)
+    if f.get("ALERT_MIN_SEVERITY") in ("Critical", "High", "Medium", "Low"):
+        up["ALERT_MIN_SEVERITY"] = f["ALERT_MIN_SEVERITY"]
+    host = f.get("SMTP_HOST", "").strip()
+    if host and not HOST_RX.match(host):
+        return False, "The relay host should be a name or an IP address."
+    up["SMTP_HOST"] = host
+    port = f.get("SMTP_PORT", "").strip() or "587"
+    if not port.isdigit() or not 0 < int(port) < 65536:
+        return False, "The port should be a number such as 587."
+    up["SMTP_PORT"] = port
+    if f.get("SMTP_SECURITY") in ("starttls", "tls", "none"):
+        up["SMTP_SECURITY"] = f["SMTP_SECURITY"]
+    up["SMTP_USER"] = f.get("SMTP_USER", "").strip()
+    up["SMTP_PASSWORD"] = f.get("SMTP_PASSWORD", "")
+    frm = f.get("SMTP_FROM", "").strip()
+    if frm and not EMAIL_RX.match(frm):
+        return False, "The From address is not an email address."
+    up["SMTP_FROM"] = frm
+    cid = f.get("OAUTH_CLIENT_ID", "").strip()
+    if cid and not GUID_RX.match(cid):
+        return False, "The app (client) ID should look like 00000000-0000-0000-0000-000000000000."
+    up["OAUTH_CLIENT_ID"] = cid
+    clear = ["SMTP_PASSWORD"] if f.get("SMTP_PASSWORD_CLEAR") == "1" else []
+    if meth == "relay" and not (host and frm and to):
+        ST.save(up, clear=clear)
+        return False, "Saved, but the relay needs a host, a From address and at least one recipient before it can send."
+    if meth == "oauth" and not (cid and to):
+        ST.save(up, clear=clear)
+        return False, "Saved, but Microsoft 365 needs the app (client) ID and at least one recipient."
+    ST.save(up, clear=clear)
+    extra = "" if meth != "oauth" or mailsend.status().get("refresh_token") else " Now click Sign in with Microsoft."
+    return True, "Settings saved." + extra
+
+
+def post_route(path, f):
+    """POST handlers. Each returns the address to send the browser to."""
+    if path == "/settings/email":
+        return note(*save_email(f))
+    if path == "/settings/email/test":
+        return note(*AL.test_email(AL.conf()))
+    if path == "/settings/oauth/start":
+        try:
+            return mailsend.start(ST.load())
+        except ValueError as ex:
+            return note(False, str(ex))
+    if path == "/settings/oauth/disconnect":
+        mailsend.disconnect()
+        return note(True, "Mailbox disconnected. m365tool no longer holds a token for it.")
+    return None
+
+
+def oauth_callback(params):
+    try:
+        acct = mailsend.finish(ST.load(), params)
+        return note(True, f"Connected. Alerts will be sent from {acct}. Use Send test email to check.")
+    except Exception as ex:
+        return note(False, f"Microsoft sign-in did not complete: {ex}")
+
+
 # ---------------------------------------------------------------- routing
 TID = r"([0-9a-f-]{36})"
 ROUTES = [
@@ -1193,6 +1372,7 @@ ROUTES = [
     (r"/alerts", lambda m, p: p_alerts(p)),
     (r"/reports", lambda m, p: p_fleet_reports(p)),
     (r"/mail-threats", lambda m, p: p_mail_threats(None, p)),
+    (r"/settings", lambda m, p: p_settings(p)),
     (rf"/t/{TID}/mail-threats", lambda m, p: p_mail_threats(m[1], p)),
     (rf"/t/{TID}/mail-threat/([0-9]{{1,9}})", lambda m, p: p_mail_threat(m[1], m[2])),
     (rf"/t/{TID}", lambda m, p: p_tenant(m[1])),
@@ -1234,12 +1414,55 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; "
-                         "style-src 'unsafe-inline'; img-src 'self' data:")
+                         "style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; "
+                         "form-action 'self' https://login.microsoftonline.com")
+        self.send_header("Referrer-Policy", "same-origin")
         self.end_headers()
         self.wfile.write(b)
 
-    def do_GET(self):
+    def redirect(self, where):
+        self.send_response(303)
+        self.send_header("Location", where)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def host_ok(self):
+        """Only the tunnel's own address: stops other web sites reaching this server through DNS tricks."""
+        if (self.headers.get("Host") or "").lower() in ALLOWED:
+            return True
+        self.send(421, "Wrong host name. Open the dashboard at http://localhost:8443/", "text/plain; charset=utf-8")
+        return False
+
+    def do_POST(self):
+        if not self.host_ok():
+            return
         u = urllib.parse.urlsplit(self.path)
+        origin = self.headers.get("Origin") or ""
+        ref = self.headers.get("Referer") or ""
+        same = (origin and urllib.parse.urlsplit(origin).netloc.lower() in ALLOWED) or \
+            (not origin and ref and urllib.parse.urlsplit(ref).netloc.lower() in ALLOWED)
+        n = int(self.headers.get("Content-Length") or 0)
+        if not same or n > 20000 or not (self.headers.get("Content-Type") or "").startswith("application/x-www-form-urlencoded"):
+            return self.send(403, "Refused: settings can only be changed from the dashboard's own pages.", "text/plain; charset=utf-8")
+        f = {k: v[0] for k, v in urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"), keep_blank_values=True).items()}
+        if not hmac.compare_digest(f.get("csrf", ""), csrf()):
+            return self.redirect(note(False, "That form was out of date (the dashboard restarted). Nothing was changed; try again."))
+        try:
+            where = post_route(u.path, f)
+        except Exception as ex:
+            self.log_error("error on POST %s: %r", u.path, ex)
+            where = note(False, f"Something went wrong: {ex}")
+        if where is None:
+            return self.send(404, "No such action.", "text/plain; charset=utf-8")
+        return self.redirect(where)
+
+    def do_GET(self):
+        if not self.host_ok():
+            return
+        u = urllib.parse.urlsplit(self.path)
+        if u.path == "/settings/oauth/callback":
+            return self.redirect(oauth_callback({k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}))
         if u.path == "/static/nav.js":
             return self.send(200, NAV_JS, "application/javascript; charset=utf-8")
         if u.path == "/api/mail-threats":
@@ -1264,7 +1487,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send(404, page("Not found", [("/", "All tenants")], "No such page."))
 
     def log_message(self, fmt, *args):
-        sys.stdout.write("%s %s\n" % (self.address_string(), fmt % args))
+        line = fmt % args
+        if "/settings/oauth/callback" in line:          # never log the one-time sign-in code
+            line = re.sub(r"(/settings/oauth/callback)\?\S*", r"\1?(hidden)", line)
+        sys.stdout.write("%s %s\n" % (self.address_string(), line))
         sys.stdout.flush()
 
 

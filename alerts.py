@@ -8,9 +8,10 @@ After each collector pass it compares every tenant's findings with the last know
   resolved   an open finding that is gone
 Alerts at or above ALERT_MIN_SEVERITY (default High) are delivered; every change is kept for the dashboard.
 
-Delivery channels (config/alerts.env on the encrypted disk; none set = alerts wait, shown as unsent):
+Delivery channels (dashboard Settings page, stored in config/alerts.env; none set = alerts wait, shown as unsent):
+  email: EMAIL_METHOD=relay (any SMTP server or relay, e.g. SMTPRelay365) or oauth (a Microsoft 365 mailbox
+         connected with "Sign in with Microsoft", sent through Graph; see mailsend.py); SMTP_TO = recipients
   TEAMS_WEBHOOK_URL   a Teams Workflows "post to a channel when a webhook request is received" URL
-  SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM, SMTP_TO (comma list), SMTP_STARTTLS=1
   DASHBOARD_BASE      link base for evidence links (default http://localhost:8443)
 
   alerts.py run        evaluate + deliver (the collector calls this after each pass)
@@ -21,10 +22,11 @@ Delivery channels (config/alerts.env on the encrypted disk; none set = alerts wa
 import datetime as dt, json, logging, os, smtplib, ssl, sys, urllib.error, urllib.request
 from email.message import EmailMessage
 import findings as F
+import mailsend, settings
 from m365lib import ROOT, db, iso, load_tenants, utcnow
 
 log = logging.getLogger("alerts")
-CONF_FILE = f"{ROOT}/config/alerts.env"
+CONF_FILE = settings.CONF_FILE
 SEV_ORDER = F.SEV_ORDER
 MAX_TRIES = 5
 
@@ -39,22 +41,16 @@ CREATE INDEX IF NOT EXISTS al_created ON alerts(created);
 
 
 def conf():
-    c = {"ALERT_MIN_SEVERITY": "High", "DASHBOARD_BASE": "http://localhost:8443", "SMTP_PORT": "587",
-         "SMTP_STARTTLS": "1"}
-    if os.path.exists(CONF_FILE):
-        for line in open(CONF_FILE, encoding="utf-8"):
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                c[k.strip()] = v.strip().strip('"')
-    return c
+    return settings.load(CONF_FILE)
 
 
 def channels(c):
     out = []
     if c.get("TEAMS_WEBHOOK_URL"):
         out.append("teams")
-    if c.get("SMTP_HOST") and c.get("SMTP_TO") and c.get("SMTP_FROM"):
+    m = c.get("EMAIL_METHOD")
+    if c.get("SMTP_TO") and ((m == "relay" and c.get("SMTP_HOST") and c.get("SMTP_FROM")) or
+                             (m == "oauth" and c.get("OAUTH_CLIENT_ID") and mailsend.status().get("refresh_token"))):
         out.append("email")
     return out
 
@@ -160,18 +156,11 @@ def send_teams(c, a, tenant):
             raise RuntimeError(f"Teams webhook HTTP {r.status}")
 
 
-def send_email(c, a, tenant):
-    m = EmailMessage()
-    urgent = a["kind"] not in ("resolved", "test") and a["sev"] in ("Critical", "High")
+def compose_email(c, a, tenant):
+    """Subject, plain-text body and whether to mark it High importance."""
+    urgent = a["kind"] == "test" or (a["kind"] != "resolved" and a["sev"] in ("Critical", "High"))
     mail = a.get("key") == "mail_threats" and a["kind"] != "resolved"
-    m["Subject"] = ("HIGH ALERT: " if mail else "") + "m365tool alert " + summary_line(a, tenant)
-    m["From"] = c["SMTP_FROM"]
-    m["To"] = c["SMTP_TO"]
-    if urgent:                             # shows as High importance in Outlook and most other mail apps
-        m["Importance"] = "High"
-        m["X-Priority"] = "1 (Highest)"
-        m["X-MSMail-Priority"] = "High"
-        m["Priority"] = "urgent"
+    subject = ("HIGH ALERT: " if mail else "") + "m365tool alert " + summary_line(a, tenant)
     items = json.loads(a.get("new_items") or "[]") if isinstance(a.get("new_items"), str) else list(a.get("new_items") or [])
     lines = [f'{KIND_LABEL.get(a["kind"], a["kind"])}: {a["title"]}', "", a.get("detail") or "", "",
              f"Tenant: {tenant}", f'Severity: {a["sev"]}']
@@ -184,19 +173,45 @@ def send_email(c, a, tenant):
         lines.append("New items: " + readable(items))
     lines += ["", "Evidence: " + full_link(c, a.get("link")),
               "(Open the dashboard tunnel first: Documents\\m365tool-dev\\Open dashboard.cmd)"]
-    m.set_content("\n".join(lines))
+    return subject, "\n".join(lines), urgent
+
+
+def recipients(c):
+    return [x.strip() for x in (c.get("SMTP_TO") or "").replace(";", ",").split(",") if x.strip()]
+
+
+def send_relay(c, subject, body, high):
+    m = EmailMessage()
+    m["Subject"] = subject
+    m["From"] = c["SMTP_FROM"]
+    m["To"] = ", ".join(recipients(c))
+    if high:                               # shows as High importance in Outlook and most other mail apps
+        m["Importance"] = "High"
+        m["X-Priority"] = "1 (Highest)"
+        m["X-MSMail-Priority"] = "High"
+        m["Priority"] = "urgent"
+    m.set_content(body)
     port = int(c.get("SMTP_PORT") or 587)
+    sec = c.get("SMTP_SECURITY") or "starttls"
     ctx = ssl.create_default_context()
-    if port == 465:
+    if sec == "tls":
         s = smtplib.SMTP_SSL(c["SMTP_HOST"], port, context=ctx, timeout=30)
     else:
         s = smtplib.SMTP(c["SMTP_HOST"], port, timeout=30)
-        if c.get("SMTP_STARTTLS", "1") == "1":
+        if sec == "starttls":
             s.starttls(context=ctx)
     with s:
         if c.get("SMTP_USER"):
             s.login(c["SMTP_USER"], c.get("SMTP_PASSWORD", ""))
         s.send_message(m)
+
+
+def send_email(c, a, tenant):
+    subject, body, high = compose_email(c, a, tenant)
+    if c.get("EMAIL_METHOD") == "oauth":
+        mailsend.send(c, subject, body, recipients(c), high)
+    else:
+        send_relay(c, subject, body, high)
 
 
 SENDERS = {"teams": send_teams, "email": send_email}
@@ -290,6 +305,21 @@ def preview():
               "link": "/", "new_items": "[]", "created": iso(utcnow())}
     print("Teams card sample:", json.dumps(teams_payload(c, sample, next(iter(names.values()), "tenant")))[:400], "...")
     return 0
+
+
+def test_email(c):
+    """One test message by email only (the Settings page's button). Returns a line for the operator."""
+    if "email" not in channels(c):
+        return False, "Email is not fully set up: choose a method, fill in its fields and the recipients, then save."
+    a = {"kind": "test", "sev": "Info", "title": "Test alert from m365tool",
+         "detail": "If you can read this, alert email works. It is marked High importance, as real alerts will be.",
+         "link": "/", "new_items": "[]", "created": iso(utcnow())}
+    try:
+        send_email(c, a, "m365tool")
+        how = f'through {c.get("SMTP_HOST")}' if c.get("EMAIL_METHOD") == "relay" else f'from {mailsend.status().get("account")}'
+        return True, f"Test email sent {how} to {', '.join(recipients(c))}."
+    except Exception as ex:
+        return False, f"Test email failed: {ex}"
 
 
 def test():
