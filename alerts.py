@@ -225,11 +225,19 @@ def run(conn=None):
     prepare(conn)
     c = conf()
     total = 0
+    changed = []
     for t in load_tenants():
         made = evaluate(conn, t["tenant_id"], c["ALERT_MIN_SEVERITY"])
         total += len(made)
+        changed += [(t["tenant_id"], a) for a in made]
         for a in made:
             log.info("change: %s %s [%s]%s", a["kind"], a["title"], a["sev"], "" if a["notify"] else " (below threshold)")
+    try:                                   # AI analysis of what changed (off unless config/ai.env enables it)
+        import analyst
+        analyst.prepare(conn)
+        analyst.auto_for_alerts(conn, changed)
+    except Exception as ex:
+        log.error("AI analyst: %s", ex)
     sent = deliver(conn, c)
     if not channels(c):
         pending = conn.execute("SELECT COUNT(*) FROM alerts WHERE notify=1 AND delivered_at IS NULL").fetchone()[0]

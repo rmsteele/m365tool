@@ -71,3 +71,24 @@ ssh -N -L 8443:127.0.0.1:8443 m365tool-dev    # then open http://localhost:8443/
 Single-tenant app, certificate credential, application permissions (all read-only): Microsoft Graph
 `Directory.Read.All`, `AuditLog.Read.All`, `Policy.Read.All`, `Reports.Read.All`, `SecurityEvents.Read.All`;
 Office 365 Management APIs `ActivityFeed.Read`. Admin consent granted by the tenant's admin.
+
+## AI analyst (`analyst.py`)
+
+Explains a finding and drafts the fix with Claude (`claude-opus-5-5` by default, structured JSON output,
+server-side refusal fallback). It runs from the alert engine for new, escalated or new-activity alerts at or
+above `AI_MIN_SEVERITY`, and once per unchanged finding (the evidence fingerprint must change to re-run).
+
+**Privacy.** Before anything leaves the VM, every email address, user principal name, display name, verified
+domain, tenant name and prefix, IP address and object ID is replaced with a placeholder (`user-3@domain-1`,
+`ip-7`, `id-2`, "the tenant"). The answer is mapped back on the VM. The exact text sent is stored with each
+analysis and shown on the dashboard ("What was sent"); "See exactly what would be sent" previews it before any key exists.
+
+**Setup.** Needs the official `anthropic` Python package (not yet installed: it is a download) and a Claude
+Console API key in `config/ai.env` (see `ai.env.example`). With either missing it does nothing and says why.
+
+    python3 analyst.py preview <tenant-id> <finding-key>   # what would be sent; sends nothing
+    python3 analyst.py run <tenant-id> <finding-key>       # analyze now
+    python3 analyst.py open                                # analyze every open finding not yet analyzed
+
+Dashboard: each finding has its own page (`/t/<tenant>/finding/<key>`) with the analysis, steps, effect on
+users, and the token cost.

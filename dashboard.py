@@ -302,7 +302,7 @@ def p_all_findings(params):
             if high and x["sev"] not in ("Critical", "High"):
                 continue
             rows.append((SEV_ORDER[x["sev"]], (f'<a href="{e(url("/findings", sev="high"))}"><span class="sev {x["sev"]}">{x["sev"]}</span></a>',
-                         a(f'/t/{t["tenant_id"]}', t["name"]), a(x["link"], x["title"]), e(x["detail"]))))
+                         a(f'/t/{t["tenant_id"]}', t["name"]), a(f'/t/{t["tenant_id"]}/finding/{x["key"]}', x["title"]), e(x["detail"]))))
     rows.sort(key=lambda r: r[0])
     pills = (f'<a class="pill {"" if high else "on"}" href="/findings">All</a>'
              f'<a class="pill {"on" if high else ""}" href="{e(url("/findings", sev="high"))}">Critical and high only</a>')
@@ -345,7 +345,7 @@ def p_tenant(tid):
                "FROM signins WHERE tenant_id=? AND created>=? GROUP BY 1,2", tid, days[0]):
         sby[r["d"]][r["k"]] = r["n"]
     ftable = table(["Severity", "Finding"], [(f'<span class="sev {x["sev"]}">{x["sev"]}</span>',
-                                             a(x["link"], x["title"]) + f'<div class="muted">{e(x["detail"])}</div>')
+                                             a(f"{T}/finding/{x['key']}", x["title"]) + f'<div class="muted">{e(x["detail"])}</div>')
                                             for x in f[:6]], "No findings.")
     body = tabs(tid, "") + tl + '<h2>Top findings</h2>' + ftable + \
         (f'<p>{a(f"{T}/findings", f"All {len(f)} findings ›")}</p>' if len(f) > 6 else "") + \
@@ -360,11 +360,69 @@ def p_tenant(tid):
 
 def p_findings(tid):
     f = findings(tid)
-    rows = [(f'<span class="sev {x["sev"]}">{x["sev"]}</span>', a(x["link"], x["title"]), e(x["detail"]),
+    rows = [(f'<span class="sev {x["sev"]}">{x["sev"]}</span>', a(f"/t/{tid}/finding/{x['key']}", x["title"]), e(x["detail"]),
              a(x["link"], "Evidence ›")) for x in f]
     return page("Findings", tcrumbs(tid, (None, "Findings")),
                 tabs(tid, "/findings") + table(["Severity", "Finding", "Why it matters", ""], rows, "No findings."),
                 "Rule checks over the latest posture snapshot, sign-ins and audit log. Each links to the evidence.")
+
+
+def ai_block(tid, key):
+    import analyst
+    c = analyst.conf()
+    r = analyst.latest(con(), tid, key)
+    T = f"/t/{tid}"
+    prev = a(f"{T}/finding/{key}/ai-preview", "See exactly what would be sent ›")
+    if not r:
+        if c.get("AI_ENABLED") != "1":
+            return (f'<div class="card"><b>AI analysis</b><p class="muted">Not switched on yet. It needs a Claude API key in '
+                    f'config/ai.env and AI_ENABLED=1. Names, email addresses, domains, IP addresses and object IDs are '
+                    f'replaced with placeholders before anything leaves this server.</p><p>{prev}</p></div>')
+        return f'<div class="card"><b>AI analysis</b><p class="muted">No analysis yet. One is made when this finding raises an alert at or above {e(c.get("AI_MIN_SEVERITY"))}.</p><p>{prev}</p></div>'
+    sent = a(f"{T}/finding/{key}/ai-sent", "What was sent ›")
+    if r["status"] != "ok":
+        return f'<div class="card"><b>AI analysis</b><p>Failed {ago(r["created"])}: {e(r["error"])}</p><p>{sent}</p></div>'
+    x = r["result"]
+    acts = "".join(f'<tr><td>{i}</td><td><b>{e(s["step"])}</b><div class="muted">{e(s["why"])}</div></td><td>{e(s["where"])}</td>'
+                   f'<td>{e(s["user_impact"])}</td><td>{e(s["urgency"])}</td></tr>' for i, s in enumerate(x["actions"], 1))
+    lst = lambda xs: "<ul>" + "".join(f"<li>{e(v)}</li>" for v in xs) + "</ul>" if xs else '<p class="muted">None.</p>'
+    return (f'<div class="card"><b>AI analysis</b> <span class="sev {e(x["severity"])}">{e(x["severity"])}</span> '
+            f'<span class="pill">{e(x["assessment"])}</span><span class="pill">Confidence: {e(x["confidence"])}</span>'
+            f'<h2 style="margin-top:10px">{e(x["headline"])}</h2><p>{e(x["explanation"])}</p>'
+            f'<h2>Check first</h2>{lst(x["check_first"])}<h2>What to do</h2>'
+            f'<div class="tw"><table><tr><th>#</th><th>Step</th><th>Where</th><th>Effect on users</th><th>When</th></tr>{acts}</table></div>'
+            f'<h2>Evidence it relied on</h2>{lst(x["evidence"])}'
+            f'<p class="muted">{e(r["model"])} · {ago(r["created"])} · {r["input_tokens"]} in / {r["output_tokens"]} out tokens · '
+            f'${r["cost_usd"]:.4f} · {sent}</p></div>')
+
+
+def p_finding(tid, key):
+    f = next((x for x in findings(tid) if x["key"] == key), None)
+    if not f:
+        return None
+    T = f"/t/{tid}"
+    body = (f'<div class="card"><span class="sev {f["sev"]}">{f["sev"]}</span> <b>{e(f["title"])}</b>'
+            f'<p>{e(f["detail"])}</p><p>{a(f["link"], "Evidence ›")}</p></div>' + ai_block(tid, key))
+    return page(f["title"], tcrumbs(tid, (f"{T}/findings", "Findings"), (None, f["title"])), body)
+
+
+def p_ai_text(tid, key, which):
+    import analyst
+    T = f"/t/{tid}"
+    f = next((x for x in findings(tid) if x["key"] == key), None)
+    title = f["title"] if f else key
+    if which == "sent":
+        r = analyst.latest(con(), tid, key)
+        if not r:
+            return None
+        text, sub = r["sent"], f"The exact text sent to {e(r['model'])} {ago(r['created'])}. Placeholders only."
+    else:
+        if not f:
+            return None
+        _, text, _ = analyst.compose(con(), tid, key, bind=False)
+        sub = "What would be sent if this finding were analyzed now. Nothing has been sent."
+    return page("AI input", tcrumbs(tid, (f"{T}/findings", "Findings"), (f"{T}/finding/{key}", title), (None, "AI input")),
+                f"<pre>{e(text)}</pre>", sub)
 
 
 def p_users(tid, params):
@@ -885,6 +943,8 @@ ROUTES = [
     (r"/alerts", lambda m, p: p_alerts(p)),
     (rf"/t/{TID}", lambda m, p: p_tenant(m[1])),
     (rf"/t/{TID}/findings", lambda m, p: p_findings(m[1])),
+    (rf"/t/{TID}/finding/([a-z_]{{1,40}})", lambda m, p: p_finding(m[1], m[2])),
+    (rf"/t/{TID}/finding/([a-z_]{{1,40}})/ai-(sent|preview)", lambda m, p: p_ai_text(m[1], m[2], m[3])),
     (rf"/t/{TID}/users", lambda m, p: p_users(m[1], p)),
     (rf"/t/{TID}/user/([0-9a-f-]{{36}})", lambda m, p: p_user(m[1], m[2])),
     (rf"/t/{TID}/signins", lambda m, p: p_signins(m[1], p)),
