@@ -14,7 +14,7 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-ReadWritePaths=/srv/m365tool/state
+ReadWritePaths=/srv/m365tool/state /srv/m365tool/config
 
 [Install]
 WantedBy=multi-user.target

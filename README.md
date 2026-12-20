@@ -89,6 +89,27 @@ Email methods, chosen on the page:
 High and Critical alerts, and test emails, are marked High importance (Graph `importance: high`, or the Importance and
 X-Priority headers over SMTP).
 
+## Exchange rule inventory (`exo.py`, `exo_inventory.ps1`)
+
+Hourly (`m365tool-exo.timer`), read-only, app-only with the tenant's existing m365tool certificate. Needs PowerShell 7
+(`powershell` package from packages.microsoft.com) and Microsoft's `ExchangeOnlineManagement` module installed for
+the `deploy` user. It reads every mailbox's forwarding, every inbox rule with `Get-InboxRule -IncludeHidden` (and marks
+the hidden ones), mail flow rules, the outbound spam policy's auto-forwarding mode and remote domain auto-forward
+settings. The result is the snapshot kind `exo`. `mailrules.inventory()` then flags suspicious rules that exist now (also
+ones made before m365tool was collecting, and hidden rules) and resolves open threats that are gone. A mailbox that could
+not be read is never taken as "rule removed".
+
+Reports (Exchange Online category): All mail rules, Inbox rules, Hidden inbox rules, Legacy and client-only rules,
+Mailbox forwarding, Mail flow rules, Suspicious mail rules, Auto-forwarding policy, and All mail rule changes (audit
+log, including `UpdateInboxRules` from Outlook). Outlook client-only rules keep some details on the PC that made them;
+Exchange lists them with less detail. All tenants are Exchange Online, so on-premises Exchange is not read.
+
+One-time per tenant setup (a tenant admin does it; m365tool never changes a tenant):
+1. Add the application permission Office 365 Exchange Online `Exchange.ManageAsApp` to the read-only app and grant consent.
+2. Run `tools/exo_grant_readonly.ps1` (device-code sign-in). It creates the Exchange service principal, a custom role
+   "m365tool Inbox Rule Reader" cut down to `Get-InboxRule` only (Microsoft's view-only roles lack it), and assigns that
+   role with View-Only Recipients and View-Only Configuration. The script header says how to undo it.
+
 ## Mail threats (`mailrules.py`)
 
 Each collector pass reads new audit records for inbox rules (New-/Set-/Enable-/Remove-/Disable-InboxRule and

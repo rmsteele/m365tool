@@ -271,6 +271,23 @@ ev("sendas", "exchange", "Send As and Send on Behalf granted", "Permission to se
 ev("folder_perms", "exchange", "Mailbox folder permissions", "Calendar and folder sharing changed.",
    ["Add-MailboxFolderPermission", "Set-MailboxFolderPermission", "Remove-MailboxFolderPermission"])
 ev("inbox_rules", "exchange", "Inbox rules created or changed", "Attackers hide replies with inbox rules.", where=F.EVENT_RULES["inbox_rules"])
+# current rules, from the hourly Exchange inventory (exo.py)
+for _id, _title, _desc, _kind in (
+        ("mail_rules_all", "All mail rules (current)", "Every inbox rule in every mailbox (hidden ones too), mailbox forwarding and "
+         "mail flow rules, as Exchange has them now.", "all"),
+        ("mail_rules_inbox", "Inbox rules (current)", "Every inbox rule in every mailbox, hidden ones included.", "inbox"),
+        ("mail_rules_hidden", "Hidden inbox rules", "Rules that do not show in Outlook or Outlook on the web. Rarely legitimate.", "hidden"),
+        ("mail_rules_legacy", "Legacy and client-only rules", "Rules Exchange cannot fully manage: made by older Outlook versions, "
+         "with Outlook-only conditions or actions, or in error.", "legacy"),
+        ("mail_rules_forwarding", "Mailbox forwarding (current)", "Mailboxes forwarding all their mail somewhere.", "forwarding"),
+        ("mail_rules_transport", "Mail flow rules (current)", "Organization-wide rules on all mail.", "transport"),
+        ("mail_rules_flagged", "Suspicious mail rules", "Rules and forwards m365tool flags as threats, open or resolved.", "flagged"),
+        ("mail_rules_policy", "Auto-forwarding policy", "Whether the organization lets mail be forwarded outside automatically.", "policy")):
+    rep(_id, "exchange", _title, _desc, "custom", fn="mail_rules", which=_kind)
+ev("mail_rule_changes", "exchange", "All mail rule changes (audit log)", "Every change to inbox rules (Outlook and web), "
+   "mail flow rules and forwarding, from the audit log.",
+   ["New-InboxRule", "Set-InboxRule", "Enable-InboxRule", "Disable-InboxRule", "Remove-InboxRule", "UpdateInboxRules",
+    "New-TransportRule", "Set-TransportRule", "Remove-TransportRule", "Enable-TransportRule", "Disable-TransportRule"])
 ev("transport_rules", "exchange", "Mail flow (transport) rules", "Tenant-wide rules on all mail.",
    ["New-TransportRule", "Set-TransportRule", "Remove-TransportRule", "Enable-TransportRule", "Disable-TransportRule"])
 ev("connectors", "exchange", "Mail connectors", "Inbound and outbound connectors added or changed.",
@@ -641,6 +658,88 @@ def c_score_history(tid, r, q, window):
         rows.append([(s.get("createdDateTime") or "")[:10], round(s.get("currentScore") or 0, 1), s.get("maxScore"),
                      f'{F.pct(s.get("currentScore") or 0, s.get("maxScore") or 0)}%', s.get("activeUserCount"), s.get("licensedUserCount")])
     return ["Date", "Score", "Max", "Percent", "Active users", "Licensed users"], rows
+
+
+def _yn(v):
+    return "Yes" if str(v).lower() in ("true", "1") else "No" if str(v).lower() in ("false", "0") else (v or "—")
+
+
+def _list(v):
+    return ", ".join(v) if isinstance(v, list) else (v or "")
+
+
+def c_mail_rules(tid, r, search, window):
+    """Current mail rules from the Exchange inventory snapshot."""
+    row = F.q("SELECT ok, data FROM snapshots WHERE tenant_id=? AND kind='exo'", tid)
+    data = json.loads(row[0]["data"]) if row else None
+    T = f"/t/{tid}"
+    which = r["which"]
+    if which == "flagged":
+        rows = []
+        for t in F.q("SELECT * FROM mail_threats WHERE tenant_id=? ORDER BY status='open' DESC, last_seen DESC", tid) \
+                if F.q("SELECT 1 FROM sqlite_master WHERE name='mail_threats'") else []:
+            link = f"{T}/mail-threat/{t['id']}"
+            rows.append([(t["status"], link), t["sev"], t["mailbox"], ((t["rule_name"] or t["kind"].replace("_", " ")), link),
+                         "; ".join(json.loads(t["reasons"] or "[]")), (t["last_seen"] or "")[:16].replace("T", " ")])
+        return ["Status", "Severity", "Mailbox", "Rule", "Why flagged", "Last change"], rows
+    if not data or not isinstance(data, dict) or not data.get("mailboxes"):
+        msg = (data or {}).get("last_error") if isinstance(data, dict) else None
+        return ["Exchange inventory"], [[("Not available yet" + (f": {msg[:200]}" if msg else ". Set it up under Settings > "
+                                          "Exchange rule inventory."), "/settings")]]
+    users = {(u.get("userPrincipalName") or "").lower(): u["id"] for u in F.posture(tid)["users"]}
+    smtp_upn = {(m.get("smtp") or "").lower(): (m.get("upn") or "").lower() for m in data["mailboxes"]}
+    def who(addr):
+        uid = users.get(smtp_upn.get((addr or "").lower(), (addr or "").lower()))
+        return (addr, f"{T}/user/{uid}") if uid else addr
+    threats = {}
+    if F.q("SELECT 1 FROM sqlite_master WHERE name='mail_threats'"):
+        threats = {t["rule_key"]: t for t in F.q("SELECT id, rule_key, sev FROM mail_threats WHERE tenant_id=? AND status='open'", tid)}
+    def flag(key):
+        t = threats.get(key)
+        return (f"{t['sev']} threat #{t['id']}", f"{T}/mail-threat/{t['id']}") if t else ""
+    rows = []
+    if which == "policy":
+        for p in data.get("outbound_policies") or []:
+            mode = p.get("AutoForwardingMode")
+            rows.append(["Outbound spam policy", p.get("Name"), mode, "Automatic (Microsoft blocks outside forwarding by default)"
+                         if mode == "Automatic" else "Outside forwarding allowed" if mode == "On" else "Outside forwarding blocked" if mode == "Off" else ""])
+        for d in data.get("remote_domains") or []:
+            rows.append(["Remote domain", f'{d.get("Name")} ({d.get("DomainName")})', "Auto-forward " + ("allowed" if d.get("AutoForwardEnabled") else "blocked"), ""])
+        return ["Setting", "Name", "Value", "Meaning"], rows
+    if which in ("all", "inbox", "hidden", "legacy"):
+        for x in data.get("inbox_rules") or []:
+            legacy = str(x.get("SupportedByTask")).lower() == "false" or str(x.get("InError")).lower() == "true" or \
+                str(x.get("IsValid")).lower() == "false"
+            if which == "hidden" and not x.get("hidden") or which == "legacy" and not legacy:
+                continue
+            kind = "Inbox rule" + (" (hidden)" if x.get("hidden") else "") + (" (legacy / client-only)" if legacy else "")
+            acts = [f"{lab} {_list(x.get(k))}" for k, lab in (("ForwardTo", "forward to"), ("RedirectTo", "redirect to"),
+                    ("ForwardAsAttachmentTo", "forward as attachment to"), ("MoveToFolder", "move to"), ("CopyToFolder", "copy to"))
+                    if x.get(k)]
+            acts += [lab for k, lab in (("DeleteMessage", "delete"), ("SoftDeleteMessage", "delete"), ("MarkAsRead", "mark read"),
+                                        ("StopProcessingRules", "stop processing more rules")) if str(x.get(k)).lower() == "true"]
+            key = f"inbox|{(x.get('mailbox') or '').lower()}|{(x.get('Name') or '').strip().lower()}"
+            rows.append([kind, who(x.get("mailbox")), x.get("Name") or "(no name)", _yn(x.get("Enabled")), x.get("Priority") or "",
+                         " ".join((x.get("Description") or "").split())[:400], "; ".join(acts) or "—", flag(key)])
+    if which in ("all", "forwarding"):
+        for m in data.get("mailboxes") or []:
+            if m.get("forwarding_smtp") or m.get("forwarding_address"):
+                tgt = m.get("forwarding_smtp") or m.get("forwarding_address")
+                rows.append(["Mailbox forwarding", who(m.get("smtp")), "", "Yes", "", "All mail",
+                             f"forward to {tgt}" + ("; keep a copy" if m.get("deliver_and_forward") else ""),
+                             flag(f"forward|{(m.get('smtp') or '').lower()}")])
+    if which in ("all", "transport"):
+        for t in data.get("transport_rules") or []:
+            rows.append(["Mail flow rule", "(all mailboxes)", t.get("Name"), "Yes" if t.get("State") == "Enabled" else "No",
+                         t.get("Priority") or "", " ".join((t.get("Description") or "").split())[:400],
+                         "; ".join(f"{lab} {_list(t.get(k))}" for k, lab in (("RedirectMessageTo", "redirect to"),
+                                   ("BlindCopyTo", "BCC"), ("AddToRecipients", "add recipient"), ("CopyTo", "copy to")) if t.get(k))
+                         or "see description", flag(f"transport|{(t.get('Name') or '').strip().lower()}")])
+    if search:
+        ql = search.lower()
+        rows = [x for x in rows if ql in json.dumps(x, default=str).lower()]
+    return ["Type", "Mailbox", "Rule", "Enabled", "Priority", "Conditions and actions (Exchange's description)", "Actions",
+            "Flagged"], rows
 
 
 def c_domains_list(tid, r, q, window):

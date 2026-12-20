@@ -1289,8 +1289,41 @@ def p_settings(params):
 alerts@ is best). Microsoft shows its consent page; accept it. That is the only step a client tenant needs.</li></ol>
 <p class="muted">m365tool can then send only as that one mailbox. To stop it, click Disconnect here, or remove the app under
 Enterprise applications in that tenant.</p></details>'''
-    return page("Settings", [("/", "All tenants"), (None, "Settings")], msg + form,
+    return page("Settings", [("/", "All tenants"), (None, "Settings")], msg + form + exo_settings(),
                 "Changes here affect m365tool only. Nothing is ever written to a tenant.")
+
+
+def exo_settings():
+    """Status and one-time setup of the Exchange rule inventory, per tenant."""
+    out = ['<h2>Exchange rule inventory</h2><p class="muted">Every inbox rule (hidden ones too), mailbox forwarding and mail '
+           'flow rule, read hourly with read-only Exchange access. Feeds the Mail rules reports and the mail threat alerts.</p>']
+    for t in q("SELECT tenant_id, name FROM tenants ORDER BY name"):
+        tid = t["tenant_id"]
+        r = q("SELECT taken, ok, data FROM snapshots WHERE tenant_id=? AND kind='exo'", tid)
+        d = json.loads(r[0]["data"]) if r else {}
+        if r and r[0]["ok"] and d.get("mailboxes"):
+            state = (f'<span class="sev okb">Working</span> last read {e(ago(r[0]["taken"]))}: {len(d["mailboxes"])} mailboxes, '
+                     f'{a(f"/t/{tid}/report/mail_rules_inbox", str(len(d.get("inbox_rules") or [])) + " inbox rules")} '
+                     f'({a(f"/t/{tid}/report/mail_rules_hidden", str(sum(1 for x in d.get("inbox_rules") or [] if x.get("hidden"))) + " hidden")}), '
+                     f'{a(f"/t/{tid}/report/mail_rules_transport", str(len(d.get("transport_rules") or [])) + " mail flow rules")}'
+                     + (f', {len(d.get("errors") or [])} read error(s)' if d.get("errors") else ""))
+        elif r:
+            state = f'<span class="sev High">Not working</span> last try {e(ago(r[0]["taken"]))}: {e((d.get("last_error") or "see errors")[:300])}'
+        else:
+            state = '<span class="sev Info">Not set up</span>'
+        out.append(f'<div class="card"><b>{e(t["name"] or tid)}</b><br>{state}</div>')
+    out.append('''<details class="card"><summary><b>Setting up the Exchange rule inventory (once per tenant)</b></summary><ol>
+<li>Entra admin center &gt; App registrations &gt; the m365tool read-only app &gt; API permissions &gt; Add a permission &gt;
+<b>APIs my organization uses</b> &gt; <b>Office 365 Exchange Online</b> &gt; Application permissions &gt;
+<code>Exchange.ManageAsApp</code>. Then <b>Grant admin consent</b>.</li>
+<li>Give the app read-only Exchange roles: on the VM run <code>tools/exo_grant_readonly.ps1</code> (it prints a code to
+enter at microsoft.com/devicelogin as an admin). It creates one custom role limited to <code>Get-InboxRule</code> and
+assigns it with the built-in View-Only Recipients and View-Only Configuration roles. Nothing else changes.</li>
+<li>Wait up to an hour for Exchange to apply the roles. The inventory runs hourly; this card then shows Working.</li></ol>
+<p class="muted">Outlook rules marked "client only" run only in Outlook on one PC and keep some of their details there.
+Exchange may list them with less detail or not at all; the ones Exchange cannot fully manage appear in the Legacy and
+client-only rules report, and every change made from Outlook shows in All mail rule changes.</p></details>''')
+    return "".join(out)
 
 
 def save_email(f):

@@ -218,8 +218,10 @@ def prepare(conn):
 
 def upsert(conn, tid, key, kind, mailbox, name, sev, reasons, actions, targets, ext, rec, ev_id, when):
     row = conn.execute("SELECT * FROM mail_threats WHERE tenant_id=? AND rule_key=?", (tid, key)).fetchone()
-    actor = rec.get("UserId") or ""
-    ip = rec.get("ClientIP") or rec.get("ClientIPAddress") or ""
+    actor = rec.get("UserId") or (row["actor"] if row else "") or ""
+    ip = rec.get("ClientIP") or rec.get("ClientIPAddress") or (row["client_ip"] if row else "") or ""
+    if row is not None and row["status"] == "resolved" and (row["resolved_at"] or "") >= (when or "").rstrip("Z"):
+        return "stale"                      # an old record arriving after the rule was already seen removed
     if row is None:
         conn.execute("INSERT INTO mail_threats (tenant_id, rule_key, kind, mailbox, rule_name, sev, reasons, actions, targets, "
                      "external, actor, client_ip, first_event, last_event, events, first_seen, last_seen, status) "
@@ -342,7 +344,7 @@ def scan(conn, tid, full=False):
     marks = ",".join("?" * len(OPS))
     evs = conn.execute(f"SELECT rowid, id, operation, creation_time, raw FROM events WHERE tenant_id=? AND rowid>? "
                        f"AND operation IN ({marks}) ORDER BY creation_time, rowid", (tid, start, *OPS)).fetchall()
-    stats = {"new": 0, "updated": 0, "reopened": 0, "resolved": 0}
+    stats = {"new": 0, "updated": 0, "reopened": 0, "resolved": 0, "stale": 0}
     for ev in evs:
         try:
             handle(conn, tid, ev, domains, stats)
@@ -353,6 +355,78 @@ def scan(conn, tid, full=False):
     conn.commit()
     if any(stats.values()):
         log.info("mail threats: %s", ", ".join(f"{k} {v}" for k, v in stats.items() if v))
+    return stats
+
+
+def inventory(conn, tid, data):
+    """Current-state check from the Exchange inventory (exo.py): flags suspicious rules and forwards that exist now,
+    including ones made before m365tool started collecting, and resolves open threats that no longer exist."""
+    prepare(conn)
+    domains = org_domains(conn, tid)
+    when = (data.get("taken") or iso(utcnow())).rstrip("Z")
+    stats = {"new": 0, "updated": 0, "reopened": 0, "resolved": 0, "stale": 0}
+    seen = set()
+    failed_mbx = {e.split(" ", 2)[1].split(":")[0].lower() for e in data.get("errors") or [] if e.startswith("Get-InboxRule")}
+    for r in data.get("inbox_rules") or []:
+        mbx = (r.get("mailbox") or "").lower()
+        name = (r.get("Name") or "").strip()
+        key = f"inbox|{mbx}|{name.lower()}"
+        if str(r.get("Enabled")).lower() == "false":
+            continue
+        pr = {k.lower(): v for k, v in r.items()}
+        st = inbox_rule_state({}, pr)
+        sev, reasons, actions, targets, ext = judge_rule(name, st, domains)
+        if r.get("hidden"):
+            reasons.insert(0, "the rule is hidden: it does not show in Outlook or Outlook on the web")
+            sev = sev or "High"
+        if sev:
+            seen.add(key)
+            stats[upsert(conn, tid, key, "inbox_rule", mbx, name, sev, reasons, actions, targets, ext,
+                         {}, "inventory", when)] += 1
+    for m in data.get("mailboxes") or []:
+        mbx = (m.get("smtp") or m.get("upn") or "").lower()
+        fwd = addresses(m.get("forwarding_smtp")) + addresses(m.get("forwarding_address"))
+        if not (m.get("forwarding_smtp") or m.get("forwarding_address")):
+            continue
+        targets = fwd or [str(m.get("forwarding_address"))]
+        ext = [a for a in targets if is_external(a, domains)]
+        keep = bool(m.get("deliver_and_forward"))
+        reasons = ["all mail is forwarded" + (f" to an outside address ({', '.join(ext)})" if ext else ""),
+                   "a copy stays in the mailbox, so the owner may not notice" if keep else "mail is not kept in the mailbox"]
+        key = f"forward|{mbx}"
+        seen.add(key)
+        stats[upsert(conn, tid, key, "mailbox_forward", mbx, "", "Critical" if ext else "High", reasons,
+                     [f"forwards all mail to {', '.join(targets)}"], targets, ext, {}, "inventory", when)] += 1
+    for t in data.get("transport_rules") or []:
+        if (t.get("State") or "").lower() != "enabled":
+            continue
+        targets, actions = [], []
+        for k, label in (("RedirectMessageTo", "redirects to"), ("BlindCopyTo", "BCCs"), ("AddToRecipients", "adds recipient"),
+                         ("CopyTo", "copies to")):
+            if t.get(k):
+                a = addresses(t[k]) or [str(t[k])]
+                targets += a
+                actions.append(f"{label} {', '.join(a)}")
+        if not targets:
+            continue
+        name = (t.get("Name") or "").strip()
+        ext = [a for a in targets if is_external(a, domains)]
+        key = f"transport|{name.lower()}"
+        seen.add(key)
+        stats[upsert(conn, tid, key, "transport_rule", "(all mailboxes)", name, "Critical" if ext else "High",
+                     ["an organization-wide mail flow rule copies or redirects mail" +
+                      (f" to an outside address ({', '.join(ext)})" if ext else "")],
+                     actions, sorted(set(targets)), ext, {}, "inventory", when)] += 1
+    if data.get("ok") and not any(e.startswith(("Get-EXOMailbox", "Get-TransportRule")) for e in data.get("errors") or []):
+        for t in open_threats(conn, tid):
+            if t["rule_key"] in seen or (t["last_seen"] or "") > when:
+                continue
+            if t["kind"] == "inbox_rule" and t["mailbox"] in failed_mbx:
+                continue                    # could not read that mailbox this time; leave it open
+            stats["resolved"] += resolve(conn, tid, t["rule_key"], "no longer present in Exchange (inventory)", None, when)
+    conn.commit()
+    if any(stats.values()):
+        log.info("mail threats from inventory: %s", ", ".join(f"{k} {v}" for k, v in stats.items() if v))
     return stats
 
 

@@ -130,5 +130,6 @@ def db(readonly=False):
         c = sqlite3.connect(DB_PATH)
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
+    c.execute("PRAGMA busy_timeout=30000")   # the collector and the Exchange inventory can write at the same time
     c.row_factory = sqlite3.Row
     return c
