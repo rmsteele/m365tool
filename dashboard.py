@@ -112,6 +112,14 @@ pre{background:#0b1020;color:#d1e0ff;padding:14px;border-radius:8px;overflow:aut
 .legend span{display:inline-flex;align-items:center;gap:5px;margin-right:14px;font-size:12px;color:var(--muted)}
 .legend i{width:10px;height:10px;border-radius:2px;display:inline-block}
 .kv td:first-child{color:var(--muted);width:220px}
+.mtalert{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;padding:10px 24px;color:#fff;background:#b42318;
+animation:mtflash 1.2s ease-in-out infinite}.mtalert[hidden]{display:none}.mtalert a{color:#fff;text-decoration:underline}
+.mtalert .mtk{letter-spacing:.06em}.mtalert .mtl{display:flex;flex-wrap:wrap;gap:4px 14px}.mtalert .sp{flex:1}
+.mtalert button{font:inherit;color:#b42318;background:#fff;border:0;border-radius:6px;padding:4px 10px;cursor:pointer}
+@keyframes mtflash{0%,100%{background:#b42318}50%{background:#6e0f09}}
+@media(prefers-reduced-motion:reduce){.mtalert{animation:none;outline:4px solid #fda29b;outline-offset:-4px}}
+.badge{display:inline-block;min-width:18px;text-align:center;border-radius:9px;padding:0 6px;margin-left:4px;font-size:12px;
+font-weight:700;background:#d92d20;color:#fff}ul.why{margin:0;padding-left:18px}
 .titlebar{display:flex;align-items:center;gap:12px}.back{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:8px;border:1px solid var(--line);background:var(--card);font-size:20px;color:var(--ink)}.back:hover{border-color:var(--accent);text-decoration:none}svg a rect:hover{opacity:.75}.pager{margin:10px 0}.pager a{margin-right:12px}
 """
 
@@ -131,7 +139,91 @@ NAV_JS = """(function(){
   if (b) b.addEventListener('click', function(ev){
     if (ev.button === 0 && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) { ev.preventDefault(); goBack(); }
   });
+})();
+/* Mail threat banner: flashes on every page while a suspicious rule or forward is open. "Hide for 15 min" hides it in
+   this browser only; it comes back after 15 minutes, or at once when a new threat appears, until all are resolved. */
+(function(){
+  var KEY = 'm365tool.mailThreatHide', HIDE_MS = 15 * 60 * 1000;
+  function box(){ return document.getElementById('mtalert'); }
+  function hideState(){ try { return JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (e) { return {}; } }
+  function apply(){
+    var bx = box(); if (!bx) return;
+    var h = hideState();
+    var snoozed = h.sig === bx.getAttribute('data-sig') && h.until > Date.now();
+    bx.hidden = snoozed || bx.getAttribute('data-count') === '0';
+  }
+  function el(tag, text, attrs){
+    var n = document.createElement(tag); if (text) n.textContent = text;
+    for (var k in (attrs || {})) n.setAttribute(k, attrs[k]);
+    return n;
+  }
+  function render(d){
+    var bx = box(); if (!bx) return;
+    bx.setAttribute('data-sig', d.sig); bx.setAttribute('data-count', String(d.count));
+    while (bx.firstChild) bx.removeChild(bx.firstChild);
+    if (!d.count) return;
+    bx.appendChild(el('b', 'HIGH ALERT', {'class': 'mtk'}));
+    bx.appendChild(el('span', d.title));
+    var l = el('span', '', {'class': 'mtl'});
+    d.items.forEach(function(i){ l.appendChild(el('a', i.text, {href: i.href})); });
+    bx.appendChild(l);
+    bx.appendChild(el('span', '', {'class': 'sp'}));
+    bx.appendChild(el('a', 'See all', {href: '/mail-threats'}));
+    bx.appendChild(el('button', 'Hide for 15 min', {id: 'mthide', type: 'button'}));
+  }
+  document.addEventListener('click', function(ev){
+    if (ev.target && ev.target.id === 'mthide') {
+      localStorage.setItem(KEY, JSON.stringify({sig: box().getAttribute('data-sig'), until: Date.now() + HIDE_MS}));
+      apply();
+    }
+  });
+  function poll(){
+    if (!window.fetch) return;
+    fetch('/api/mail-threats', {cache: 'no-store'}).then(function(r){ return r.json(); }).then(function(d){
+      var bx = box(); if (bx && bx.getAttribute('data-sig') !== d.sig) render(d);
+      apply();
+    }).catch(function(){});
+  }
+  apply();
+  setInterval(apply, 15000);
+  setInterval(poll, 60000);
 })();"""
+
+
+def mail_threat_rows(tid=None, status="open"):
+    try:
+        sql = ("SELECT m.*, t.name AS tname FROM mail_threats m LEFT JOIN tenants t USING (tenant_id) WHERE 1=1" +
+               (" AND m.tenant_id=?" if tid else "") + ("" if status == "all" else " AND m.status=?") +
+               " ORDER BY m.status='open' DESC, CASE m.sev WHEN 'Critical' THEN 0 ELSE 1 END, m.last_seen DESC")
+        return [dict(r) for r in q(sql, *([tid] if tid else []), *([] if status == "all" else [status]))]
+    except Exception:              # the alert engine has not created the table yet
+        return []
+
+
+def threat_label(t):
+    return {"inbox_rule": f'inbox rule "{t["rule_name"]}"', "mailbox_forward": "mailbox forwarding",
+            "transport_rule": f'mail flow rule "{t["rule_name"]}"'}.get(t["kind"], t["kind"])
+
+
+def mail_threat_summary():
+    """What the banner shows; the same data feeds /api/mail-threats so open pages update themselves."""
+    rows = mail_threat_rows()
+    sig = ",".join(f'{t["id"]}{t["sev"][0]}' for t in sorted(rows, key=lambda t: t["id"]))
+    title = (f'{len(rows)} suspicious mailbox rule(s) or forward(s) open' +
+             (", mail leaving the organization" if any(t["sev"] == "Critical" for t in rows) else "")) if rows else ""
+    items = [{"href": f'/t/{t["tenant_id"]}/mail-threat/{t["id"]}', "text": f'{t["mailbox"]}: {threat_label(t)}'}
+             for t in rows[:4]]
+    return {"sig": sig or "none", "count": len(rows), "title": title, "items": items}
+
+
+def mail_banner(s):
+    attrs = f'id="mtalert" class="mtalert" role="alert" data-sig="{e(s["sig"])}" data-count="{s["count"]}"'
+    if not s["count"]:
+        return f'<div {attrs} hidden></div>'
+    links = "".join(a(i["href"], i["text"]) for i in s["items"])
+    return (f'<div {attrs}><b class="mtk">HIGH ALERT</b><span>{e(s["title"])}</span><span class="mtl">{links}</span>'
+            f'<span class="sp"></span><a href="/mail-threats">See all</a>'
+            f'<button id="mthide" type="button">Hide for 15 min</button></div>')
 
 
 def page(title, crumbs, body, sub=""):
@@ -140,11 +232,13 @@ def page(title, crumbs, body, sub=""):
     up = parents[-1] if parents else "/"
     back = "" if title == "All tenants" and len(crumbs) == 1 else \
         f'<a id="back" class="back" href="{e(up)}" title="Back to the page you came from (Esc)">&#8592;</a>'
+    mts = mail_threat_summary()
+    badge = f'<span class="badge">{mts["count"]}</span>' if mts["count"] else ""
     return f"""<!doctype html><html><head><meta charset="utf-8"><title>{e(title)} · m365tool</title>
 <meta name="viewport" content="width=device-width,initial-scale=1"><style>{CSS}</style></head><body>
-<header><b>m365tool</b><a href="/">All tenants</a><a href="/findings">All findings</a><a href="/reports">Reports</a><a href="/alerts">Alerts</a><a href="/health">Collector health</a>
+<header><b>m365tool</b><a href="/">All tenants</a><a href="/findings">All findings</a><a href="/mail-threats">Mail threats{badge}</a><a href="/reports">Reports</a><a href="/alerts">Alerts</a><a href="/health">Collector health</a>
 <span class="sp"></span><span class="muted">dev · read-only · times UTC · Esc = back</span></header>
-<div class="crumbs">{cr}</div><main><div class="titlebar">{back}<h1>{e(title)}</h1></div>
+{mail_banner(mts)}<div class="crumbs">{cr}</div><main><div class="titlebar">{back}<h1>{e(title)}</h1></div>
 {f'<div class="sub">{sub}</div>' if sub else ''}{body}</main><script src="/static/nav.js"></script></body></html>"""
 
 
@@ -1008,6 +1102,88 @@ def p_health(_):
                 "The collector runs every 15 minutes. Microsoft keeps audit feed content for 7 days.")
 
 
+# ---------------------------------------------------------------- mail threats
+def user_link(tid, upn):
+    """A mailbox or actor -> its user page when it is a directory user, else its sign-ins."""
+    if not upn:
+        return "—"
+    u = next((u for u in posture(tid)["users"] if (u.get("userPrincipalName") or "").lower() == upn.lower()), None)
+    return a(f"/t/{tid}/user/{u['id']}", upn) if u else a(url(f"/t/{tid}/signins", user=upn), upn)
+
+
+def p_mail_threats(tid, params):
+    status = params.get("status") if params.get("status") in ("open", "resolved", "all") else "open"
+    rows = mail_threat_rows(tid, status)
+    base = f"/t/{tid}/mail-threats" if tid else "/mail-threats"
+    pills = "".join(f'<a class="pill {"on" if status == s else ""}" href="{e(url(base, status=s))}">{lab}</a>'
+                    for s, lab in (("open", "Open"), ("resolved", "Resolved"), ("all", "All")))
+    out = []
+    for t in rows:
+        T = f'/t/{t["tenant_id"]}'
+        reasons = json.loads(t["reasons"] or "[]")
+        out.append([f'<a href="{e(url(base, status="all"))}"><span class="sev {e(t["sev"])}">{e(t["sev"])}</span></a>'] +
+                   ([a(T, t["tname"] or t["tenant_id"])] if not tid else []) +
+                   [user_link(t["tenant_id"], t["mailbox"]) if "@" in (t["mailbox"] or "") else e(t["mailbox"]),
+                    a(f'{T}/mail-threat/{t["id"]}', threat_label(t)), e(reasons[0] if reasons else ""),
+                    user_link(t["tenant_id"], t["actor"]) if "@" in (t["actor"] or "") else e(t["actor"] or "—"),
+                    a(f'{T}/mail-threat/{t["id"]}', (t["last_seen"] or "")[:16].replace("T", " ")),
+                    a(url(base, status=t["status"]), t["status"])])
+    cols = ["Severity"] + (["Tenant"] if not tid else []) + ["Mailbox", "What", "Why it was flagged", "Changed by",
+                                                              "Last change", "Status"]
+    crumbs = [("/", "All tenants")] + ([(f"/t/{tid}", q1("SELECT name FROM tenants WHERE tenant_id=?", tid) or tid)] if tid else []) + \
+        [(None, "Mail threats")]
+    return page("Mail threats", crumbs, pills + table(cols, out, "No suspicious mailbox rules or forwards."),
+                "Inbox rules, mailbox forwarding and mail flow rules that look like an attacker set them up. Each stays "
+                "open until the audit log shows it removed, turned off or cleared.")
+
+
+def p_mail_threat(tid, mid):
+    r = q("SELECT * FROM mail_threats WHERE tenant_id=? AND id=?", tid, int(mid)) if mid.isdigit() else []
+    if not r:
+        return None
+    t = dict(r[0])
+    T = f"/t/{tid}"
+    reasons = json.loads(t["reasons"] or "[]")
+    acts = json.loads(t["actions"] or "[]")
+    targets = json.loads(t["targets"] or "[]")
+    ext = set(json.loads(t["external"] or "[]"))
+    evs = json.loads(t["events"] or "[]")
+    st = (f'<span class="sev okb">Resolved</span> {when(t["resolved_at"])} · {e(t["resolved_how"])}' if t["status"] == "resolved"
+          else f'<span class="sev {e(t["sev"])}">Open</span>')
+    kv = [("Status", st), ("Severity", f'<span class="sev {e(t["sev"])}">{e(t["sev"])}</span>'),
+          ("Mailbox", user_link(tid, t["mailbox"]) if "@" in (t["mailbox"] or "") else e(t["mailbox"])),
+          ("What", e(threat_label(t))),
+          ("What it does", e("; ".join(acts)) or "—"),
+          ("Why it was flagged", '<ul class="why">' + "".join(f"<li>{e(x)}</li>" for x in reasons) + "</ul>"),
+          ("Sends mail to", ", ".join(a(url(f"{T}/mail-threats", status="all"), x) + (" <b>(outside the organization)</b>" if x in ext else "")
+                                      for x in targets) or "—"),
+          ("Changed by", user_link(tid, t["actor"]) if "@" in (t["actor"] or "") else e(t["actor"] or "—")),
+          ("From IP address", a(url(f"{T}/signins", ip=t["client_ip"].split("]")[0].strip("[")), t["client_ip"]) if t["client_ip"] else "—"),
+          ("First seen", when(t["first_seen"])), ("Last change", when(t["last_seen"])),
+          ("Audit records", " · ".join(a(f"{T}/event/{x}", f"record {i + 1}") for i, x in enumerate(evs)) or "—")]
+    info = '<div class="card"><table class="kv">' + "".join(f"<tr><td>{k}</td><td>{v}</td></tr>" for k, v in kv) + "</table></div>"
+    mbx = t["mailbox"] or "<mailbox>"
+    name = (t["rule_name"] or "").replace('"', '`"')
+    fix = {"inbox_rule": [f'Get-InboxRule -Mailbox "{mbx}" | Format-List Name,Enabled,Description',
+                          f'Remove-InboxRule -Mailbox "{mbx}" -Identity "{name}"'],
+           "mailbox_forward": [f'Get-Mailbox "{mbx}" | Format-List ForwardingSmtpAddress,ForwardingAddress,DeliverToMailboxAndForward',
+                               f'Set-Mailbox "{mbx}" -ForwardingSmtpAddress $null -ForwardingAddress $null -DeliverToMailboxAndForward $false'],
+           "transport_rule": [f'Get-TransportRule -Identity "{name}" | Format-List',
+                              f'Remove-TransportRule -Identity "{name}"']}.get(t["kind"], [])
+    steps = ('<div class="card"><b>What to do</b><ol>'
+             '<li>Ask the mailbox owner whether they made this. If not, treat the account as compromised.</li>'
+             '<li>Remove it (Exchange Online PowerShell below, or Exchange admin center / Outlook on the web &gt; Rules).</li>'
+             '<li>Reset the password, revoke sessions and check the account\'s MFA methods.</li>'
+             f'<li>Check the mailbox\'s recent sign-ins: {a(url(f"{T}/signins", user=t["mailbox"]), "sign-ins for " + (t["mailbox"] or ""))}.</li>'
+             '<li>This page turns Resolved by itself on the next collector run after the audit log shows the removal. '
+             'For a false positive, run <code>mailrules.py resolve ' + str(t["id"]) + ' &lt;note&gt;</code> on the VM.</li></ol>'
+             + ("<pre>" + e("\n".join(fix)) + "</pre>" if fix else "") + "</div>")
+    tname = q1("SELECT name FROM tenants WHERE tenant_id=?", tid) or tid
+    return page(f"Mail threat #{t['id']}", [("/", "All tenants"), (T, tname), (f"{T}/mail-threats", "Mail threats"),
+                                            (None, f"#{t['id']}")], info + steps,
+                f"{threat_label(t)} on {t['mailbox']}")
+
+
 # ---------------------------------------------------------------- routing
 TID = r"([0-9a-f-]{36})"
 ROUTES = [
@@ -1016,6 +1192,9 @@ ROUTES = [
     (r"/findings", lambda m, p: p_all_findings(p)),
     (r"/alerts", lambda m, p: p_alerts(p)),
     (r"/reports", lambda m, p: p_fleet_reports(p)),
+    (r"/mail-threats", lambda m, p: p_mail_threats(None, p)),
+    (rf"/t/{TID}/mail-threats", lambda m, p: p_mail_threats(m[1], p)),
+    (rf"/t/{TID}/mail-threat/([0-9]{{1,9}})", lambda m, p: p_mail_threat(m[1], m[2])),
     (rf"/t/{TID}", lambda m, p: p_tenant(m[1])),
     (rf"/t/{TID}/findings", lambda m, p: p_findings(m[1])),
     (rf"/t/{TID}/finding/([a-z_]{{1,40}})", lambda m, p: p_finding(m[1], m[2])),
@@ -1054,7 +1233,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:")
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; "
+                         "style-src 'unsafe-inline'; img-src 'self' data:")
         self.end_headers()
         self.wfile.write(b)
 
@@ -1062,6 +1242,8 @@ class Handler(BaseHTTPRequestHandler):
         u = urllib.parse.urlsplit(self.path)
         if u.path == "/static/nav.js":
             return self.send(200, NAV_JS, "application/javascript; charset=utf-8")
+        if u.path == "/api/mail-threats":
+            return self.send(200, json.dumps(mail_threat_summary()), "application/json; charset=utf-8")
         params = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
         path = u.path.rstrip("/") or "/"
         for rx, fn in ROUTES:

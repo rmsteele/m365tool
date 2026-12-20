@@ -281,6 +281,14 @@ def evidence_pack(conn, tid, f):
         base["accounts"] = account_context(p, [a for a in actors if a])
     elif k in ("nomfa", "admins_nomfa", "stale"):
         base["accounts"] = account_context(p, f["evidence"][:25])
+    elif k == "mail_threats":
+        rows = conn.execute("SELECT * FROM mail_threats WHERE tenant_id=? AND status='open' ORDER BY id LIMIT 20", (tid,)).fetchall()
+        base["mail_threats"] = [{"type": r["kind"], "mailbox": r["mailbox"], "rule_name": r["rule_name"],
+                                 "why_flagged": json.loads(r["reasons"] or "[]"), "actions": json.loads(r["actions"] or "[]"),
+                                 "outside_addresses": json.loads(r["external"] or "[]"), "changed_by": r["actor"],
+                                 "client_ip": r["client_ip"], "first_seen": r["first_seen"], "last_change": r["last_seen"]}
+                                for r in rows]
+        base["accounts"] = account_context(p, sorted({r["mailbox"] for r in rows} | {r["actor"] for r in rows if r["actor"]}))
     elif k == "score":
         prof = {c["id"]: c for c in F.snap(tid, "score_controls")[0]}
         gaps = []

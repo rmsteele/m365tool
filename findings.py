@@ -180,6 +180,25 @@ def findings(tid):
     if fwd:
         add("forwarding", "High", f"{len(fwd)} mailbox forwarding change(s) in 7 days",
             "Mail forwarding to outside addresses is a common data-theft step.", url(f"{T}/events", ops="forwarding"), fwd)
+    try:                                   # kept by mailrules.py; open until removed, not limited to 7 days
+        mt = [dict(r) for r in q("SELECT * FROM mail_threats WHERE tenant_id=? AND status='open' "
+                                 "ORDER BY CASE sev WHEN 'Critical' THEN 0 ELSE 1 END, last_seen DESC", tid)]
+    except Exception:
+        mt = []
+    if mt:
+        import mailrules
+        lines = []
+        for t in mt[:10]:
+            acts = "; ".join(json.loads(t["actions"] or "[]"))
+            lines.append(f'- {mailrules.describe(t)}{" (" + acts + ")" if acts else ""}, changed by {t["actor"] or "unknown"}'
+                         f'{" from " + t["client_ip"] if t["client_ip"] else ""} at {(t["last_seen"] or "")[:16].replace("T", " ")} UTC.')
+        if len(mt) > 10:
+            lines.append(f"- and {len(mt) - 10} more.")
+        add("mail_threats", "Critical" if any(t["sev"] == "Critical" for t in mt) else "High",
+            f"{len(mt)} suspicious mailbox rule(s) or forward(s) open",
+            "Rules and forwards like these are how attackers read, steal or hide a user's mail after a break-in. "
+            "Each stays flagged until it is removed.\n" + "\n".join(lines),
+            f"{T}/mail-threats", [mailrules.describe(t) for t in mt])
     consent = event_ids(EVENT_RULES["consent"])
     if consent:
         add("consent", "Medium", f"{len(consent)} app consent grant(s) in 7 days",

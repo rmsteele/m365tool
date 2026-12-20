@@ -162,13 +162,25 @@ def send_teams(c, a, tenant):
 
 def send_email(c, a, tenant):
     m = EmailMessage()
-    m["Subject"] = "m365tool alert " + summary_line(a, tenant)
+    urgent = a["kind"] not in ("resolved", "test") and a["sev"] in ("Critical", "High")
+    mail = a.get("key") == "mail_threats" and a["kind"] != "resolved"
+    m["Subject"] = ("HIGH ALERT: " if mail else "") + "m365tool alert " + summary_line(a, tenant)
     m["From"] = c["SMTP_FROM"]
     m["To"] = c["SMTP_TO"]
+    if urgent:                             # shows as High importance in Outlook and most other mail apps
+        m["Importance"] = "High"
+        m["X-Priority"] = "1 (Highest)"
+        m["X-MSMail-Priority"] = "High"
+        m["Priority"] = "urgent"
     items = json.loads(a.get("new_items") or "[]") if isinstance(a.get("new_items"), str) else list(a.get("new_items") or [])
     lines = [f'{KIND_LABEL.get(a["kind"], a["kind"])}: {a["title"]}', "", a.get("detail") or "", "",
              f"Tenant: {tenant}", f'Severity: {a["sev"]}']
-    if readable(items):
+    if mail and items:
+        lines += ["", "New since the last alert:"] + [f"- {i}" for i in items[:20]]
+        lines += ["", "What to do now: check the rule or forward with the mailbox owner. If they did not set it up, remove it,",
+                  "reset the password, revoke sessions and check that mailbox's sign-ins. The evidence page has the steps.",
+                  "This stays on the dashboard until the audit log shows it removed."]
+    elif readable(items):
         lines.append("New items: " + readable(items))
     lines += ["", "Evidence: " + full_link(c, a.get("link")),
               "(Open the dashboard tunnel first: Documents\\m365tool-dev\\Open dashboard.cmd)"]
@@ -227,6 +239,11 @@ def run(conn=None):
     total = 0
     changed = []
     for t in load_tenants():
+        try:                               # suspicious inbox rules and forwards, from the events just collected
+            import mailrules
+            mailrules.scan(conn, t["tenant_id"])
+        except Exception as ex:
+            log.error("mail threat scan: %s", ex)
         made = evaluate(conn, t["tenant_id"], c["ALERT_MIN_SEVERITY"])
         total += len(made)
         changed += [(t["tenant_id"], a) for a in made]

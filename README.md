@@ -72,6 +72,32 @@ Single-tenant app, certificate credential, application permissions (all read-onl
 `Directory.Read.All`, `AuditLog.Read.All`, `Policy.Read.All`, `Reports.Read.All`, `SecurityEvents.Read.All`;
 Office 365 Management APIs `ActivityFeed.Read`. Admin consent granted by the tenant's admin.
 
+## Mail threats (`mailrules.py`)
+
+Each collector pass reads new audit records for inbox rules (New-/Set-/Enable-/Remove-/Disable-InboxRule and
+Outlook's UpdateInboxRules), mailbox forwarding (Set-Mailbox) and mail flow rules (New-/Set-/Remove-TransportRule),
+and keeps one row per rule or forward in `mail_threats`. Flagged as High, or Critical when mail leaves the organization:
+
+- rules that forward, redirect or forward as attachment
+- rules that move mail to rarely checked folders (RSS Feeds, Conversation History, Archive, Deleted Items, Junk...) or delete it
+- rule names that are not real names: blank, 1-2 characters, punctuation or digits only, one repeated character, random consonants
+- rules that match money or security words (invoice, payment, wire, password...) and hide or forward the mail
+- mailbox forwarding, and mail flow rules that redirect, BCC or add recipients
+
+A threat stays open, with no 7-day limit, until the audit log shows it removed, turned off or cleared. Ordinary rules
+stay in the Medium "inbox rule changes" finding. While any threat is open, every dashboard page shows a flashing
+HIGH ALERT banner (static when the browser asks for reduced motion). "Hide for 15 min" hides it in that browser only.
+It comes back after 15 minutes, or within a minute when a new threat appears. Pages: `/mail-threats`,
+`/t/<tid>/mail-threats`, `/t/<tid>/mail-threat/<id>` (fix steps and PowerShell). The finding `mail_threats` alerts by
+email with High importance headers and a "HIGH ALERT:" subject; every High or Critical alert email is marked High importance.
+
+    ../venv/bin/python mailrules.py list [all]
+    ../venv/bin/python mailrules.py resolve <id> <note>   # false positive
+    ../venv/bin/python mailrules.py rescan
+
+Microsoft delivers these audit records 30 minutes to several hours after the change, so "immediately" means the first
+collector pass after the record arrives.
+
 ## AI analyst (`analyst.py`)
 
 Explains a finding and drafts the fix with Claude (`claude-opus-5-5` by default, structured JSON output,
