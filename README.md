@@ -83,12 +83,16 @@ domain, tenant name and prefix, IP address and object ID is replaced with a plac
 `ip-7`, `id-2`, "the tenant"). The answer is mapped back on the VM. The exact text sent is stored with each
 analysis and shown on the dashboard ("What was sent"); "See exactly what would be sent" previews it before any key exists.
 
-**Setup.** Needs the official `anthropic` Python package (not yet installed: it is a download) and a Claude
-Console API key in `config/ai.env` (see `ai.env.example`). With either missing it does nothing and says why.
+**Setup.** Needs the official `anthropic` Python package and a Claude Console API key in `config/ai.env`
+(see `ai.env.example`). With either missing it does nothing and says why. The package lives in a venv outside
+the repo, and the service units run from it:
 
-    python3 analyst.py preview <tenant-id> <finding-key>   # what would be sent; sends nothing
-    python3 analyst.py run <tenant-id> <finding-key>       # analyze now
-    python3 analyst.py open                                # analyze every open finding not yet analyzed
+    sudo apt install python3.12-venv
+    python3 -m venv /srv/m365tool/venv && /srv/m365tool/venv/bin/pip install anthropic
+
+    ../venv/bin/python analyst.py preview <tenant-id> <finding-key>   # what would be sent; sends nothing
+    ../venv/bin/python analyst.py run <tenant-id> <finding-key>       # analyze now
+    ../venv/bin/python analyst.py open                                # analyze every open finding not yet analyzed
 
 Dashboard: each finding has its own page (`/t/<tenant>/finding/<key>`) with the analysis, steps, effect on
 users, and the token cost.
