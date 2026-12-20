@@ -3,6 +3,7 @@ Description=m365tool collector (audit feeds, sign-ins, posture; read-only)
 Wants=network-online.target
 After=network-online.target
 RequiresMountsFor=/srv/m365tool /data
+OnFailure=m365tool-alert-failure.service
 
 [Service]
 Type=oneshot

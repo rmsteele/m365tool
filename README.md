@@ -10,7 +10,9 @@ MSP-first Microsoft 365 security monitoring: collect each tenant's audit log, si
 | `m365lib.py` | Shared code: config, certificate sign-in (app-only), HTTP with retry, SQLite schema |
 | `collector.py` | Every 15 minutes: Management Activity API audit feeds, Entra sign-ins, and an hourly posture snapshot (users, groups, MFA registration, admin roles, Conditional Access, licenses, Secure Score, security defaults). GET calls only. |
 | `dashboard.py` | Read-only drill-down web console on 127.0.0.1:8443: all tenants → tenant → category → item → raw record |
-| `units/` | systemd units: collector service + 15-minute timer, dashboard service (hardened, run as `deploy`) |
+| `findings.py` | Posture model and rule checks, shared by the dashboard and the alert engine |
+| `alerts.py` | Alert engine: new, escalated, new-activity and resolved findings; Teams (Workflows webhook) and SMTP delivery; collector-failure hook |
+| `units/` | systemd units: collector service + 15-minute timer, dashboard service, collector-failure alert (hardened, run as `deploy`) |
 | `tools/testpull.py` | Read-only smoke test of the app registration and permissions |
 | `tools/startfeeds.py` | One-time: start the four audit feed subscriptions for a tenant |
 | `infra/setup-data-disk.sh` | Dev VM: LUKS2 data disk unlocked by the vTPM; moves Docker, containerd and `/srv/m365tool` onto it; turns swap off |
@@ -24,12 +26,26 @@ Standard library Python only (3.12); `openssl` is used to sign the client assert
 - **No secrets in git.** Certificates, keys, tenant IDs, the database and raw audit data live outside this folder (`/srv/m365tool/secrets`, `config`, `state`, `raw`). `.gitignore` blocks them as a second safeguard.
 - **Console navigation.** Every value links to more detail where possible, filters stack, and every page has a back arrow; Esc returns to the exact previous page.
 
+## Alerts
+
+After each collector pass, `alerts.py` compares every finding with its last state. A new finding, a raised
+severity, new members in a finding (a new user, event or country) and a resolved finding each become an alert.
+Alerts at or above `ALERT_MIN_SEVERITY` (default High) go to the channels in `config/alerts.env` (copy
+`alerts.env.example`); every change shows on the dashboard's Alerts page. If the collector fails, systemd runs
+`alerts.py failure`. Limitation: if the timer stops entirely, nothing alerts; the dashboard's collector finding shows it.
+
+```bash
+python3 alerts.py preview   # what would be sent; sends nothing
+python3 alerts.py test      # one test message to each configured channel
+```
+
 ## Layout on the dev VM
 
 ```
 /srv/m365tool/            (on the encrypted disk)
   app/                    this repository
   config/tenant.env       TENANT_ID, CLIENT_ID, CERT_KEY, CERT_CRT
+  config/alerts.env       alert channels and threshold
   secrets/                app certificate + key, GitHub deploy key
   state/collector.db      SQLite: events, signins, snapshots, cursors, runs (every row has tenant_id)
   raw/audit/<tenant>/<feed>/<day>/<contentId>.jsonl.gz

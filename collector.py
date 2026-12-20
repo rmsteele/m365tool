@@ -181,6 +181,11 @@ def run():
         log.info("tenant %s done: blobs+%d events+%d signins+%d snapshot=%d %s", t["tenant_id"][:8], blobs,
                  events, signins, snap, "OK" if not errors else "ERRORS")
         rc = rc or (1 if errors else 0)
+    try:
+        import alerts
+        alerts.run(c)
+    except Exception as e:
+        log.error("alerts failed: %s", e)
     return rc
 
 

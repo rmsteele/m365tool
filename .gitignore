@@ -8,6 +8,7 @@
 *.crt
 *.cred
 *.env
+!*.env.example
 .env*
 tenant.env
 github_deploy*

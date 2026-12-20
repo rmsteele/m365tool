@@ -10,7 +10,7 @@ from m365lib import db, parse, utcnow
 
 HOST, PORT = "127.0.0.1", 8443
 PAGE = 100
-MODERN_CLIENTS = {"Browser", "Mobile Apps and Desktop clients", ""}
+from findings import MODERN_CLIENTS
 LOCAL = threading.local()
 
 
@@ -69,174 +69,13 @@ def pct(n, d):
     return round(100 * n / d) if d else 0
 
 
-# ---------------------------------------------------------------- snapshots + posture
-_cache = {}
+import findings as F
+from findings import (SEV_ORDER, USER_FILTERS, findings, posture, snap,
+                      user_filter)
+F.use(con)
 
 
-def snap(tid, kind):
-    row = q("SELECT taken, ok, data FROM snapshots WHERE tenant_id=? AND kind=?", tid, kind)
-    if not row:
-        return [], None, False
-    taken, ok, data = row[0]
-    key = (tid, kind)
-    if _cache.get(key, (None,))[0] != taken:
-        _cache[key] = (taken, json.loads(data))
-    d = _cache[key][1]
-    return (d if ok else []), taken, bool(ok)
-
-
-def posture(tid):
-    users, _, _ = snap(tid, "users")
-    mfa = {m["id"]: m for m in snap(tid, "mfa")[0]}
-    roles = snap(tid, "roles")[0]
-    skus = {s["skuId"]: s for s in snap(tid, "skus")[0]}
-    ca = snap(tid, "ca_policies")[0]
-    scores = snap(tid, "secure_scores")[0]
-    sd = snap(tid, "security_defaults")[0]
-    admin_roles = collections.defaultdict(list)
-    for r in roles:
-        for m in r.get("members", []):
-            admin_roles[m["id"]].append(r["displayName"])
-    now = utcnow()
-    for u in users:
-        u["_mfa"] = mfa.get(u["id"], {})
-        u["_roles"] = sorted(admin_roles.get(u["id"], []))
-        u["_licensed"] = bool(u.get("assignedLicenses"))
-        u["_skus"] = [skus.get(l["skuId"], {}).get("skuPartNumber", l["skuId"]) for l in u.get("assignedLicenses", [])]
-        last = (u.get("signInActivity") or {}).get("lastSuccessfulSignInDateTime") or \
-               (u.get("signInActivity") or {}).get("lastSignInDateTime")
-        u["_last"] = last
-        u["_stale"] = (not last) or (now - parse(last)).days >= 90
-        u["_member"] = u.get("userType") == "Member"
-        u["_mfa_ok"] = bool(u["_mfa"].get("isMfaRegistered"))
-    return {"users": users, "roles": roles, "skus": skus, "ca": ca, "score": scores[0] if scores else None,
-            "scores": scores, "security_defaults": sd, "admin_roles": admin_roles}
-
-
-def user_filter(p, f):
-    us = p["users"]
-    return {
-        "all": lambda: us,
-        "active": lambda: [u for u in us if u.get("accountEnabled") and u["_member"] and u["_licensed"]],
-        "nomfa": lambda: [u for u in us if u.get("accountEnabled") and u["_member"] and u["_licensed"] and not u["_mfa_ok"]],
-        "admins": lambda: [u for u in us if u["_roles"]],
-        "admins_nomfa": lambda: [u for u in us if u["_roles"] and not u["_mfa_ok"] and u.get("accountEnabled")],
-        "disabled": lambda: [u for u in us if not u.get("accountEnabled")],
-        "guests": lambda: [u for u in us if u.get("userType") == "Guest"],
-        "stale": lambda: [u for u in us if u.get("accountEnabled") and u["_licensed"] and u["_stale"]],
-        "unlicensed": lambda: [u for u in us if u.get("accountEnabled") and u["_member"] and not u["_licensed"]],
-    }.get(f, lambda: us)()
-
-
-USER_FILTERS = [("active", "Active licensed"), ("nomfa", "No MFA"), ("admins", "Admins"),
-                ("admins_nomfa", "Admins without MFA"), ("stale", "No sign-in 90 days"), ("guests", "Guests"),
-                ("unlicensed", "Unlicensed members"), ("disabled", "Disabled"), ("all", "All")]
-
-SEV_ORDER = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Info": 4}
-
-
-def findings(tid):
-    """Rule checks. Each: key, severity, title, detail, link to the evidence."""
-    p = posture(tid)
-    out = []
-    T = f"/t/{tid}"
-    since7 = (utcnow() - dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S")
-    since24 = (utcnow() - dt.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S")
-
-    def add(key, sev, title, detail, link):
-        out.append({"key": key, "sev": sev, "title": title, "detail": detail, "link": link})
-
-    n = len(user_filter(p, "admins_nomfa"))
-    if n:
-        add("admins_nomfa", "Critical", f"{n} admin account(s) without MFA registered",
-            "Admin accounts are the first target in a breach. Register MFA or remove the role.",
-            url(f"{T}/users", f="admins_nomfa"))
-    act, nomfa = user_filter(p, "active"), user_filter(p, "nomfa")
-    if nomfa:
-        add("nomfa", "High", f"{len(nomfa)} of {len(act)} active licensed users have no MFA registered",
-            "Accounts without MFA can be taken over with a stolen password.", url(f"{T}/users", f="nomfa"))
-    enabled_ca = [x for x in p["ca"] if x.get("state") == "enabled"]
-    sd_on = bool((p["security_defaults"] or {}).get("isEnabled")) if isinstance(p["security_defaults"], dict) else False
-    if not enabled_ca and not sd_on:
-        add("no_ca", "High", "No Conditional Access policy is enforced and security defaults are off",
-            "Nothing forces MFA at sign-in.", f"{T}/ca")
-    ro = [x for x in p["ca"] if x.get("state") == "enabledForReportingButNotEnforced"]
-    if ro:
-        add("ca_report_only", "Low", f"{len(ro)} Conditional Access policy(ies) in report-only mode",
-            "Report-only policies log what they would do but block nothing.", url(f"{T}/ca", state="report"))
-    ga = [u for u in p["users"] if "Global Administrator" in u["_roles"]]
-    if len(ga) > 4:
-        add("ga_many", "Medium", f"{len(ga)} Global Administrators",
-            "Microsoft recommends fewer than 5. Use narrower roles where possible.", url(f"{T}/role", name="Global Administrator"))
-    elif len(ga) == 1:
-        add("ga_one", "Low", "Only 1 Global Administrator", "Keep a second admin or a break-glass account.",
-            url(f"{T}/role", name="Global Administrator"))
-    legacy = q("SELECT client_app, COUNT(*) n FROM signins WHERE tenant_id=? AND created>=? GROUP BY 1",
-               tid, since7)
-    legacy = [r for r in legacy if (r["client_app"] or "") not in MODERN_CLIENTS]
-    if legacy:
-        tot = sum(r["n"] for r in legacy)
-        add("legacy", "Medium", f"{tot} legacy-authentication sign-in(s) in 7 days",
-            "Legacy protocols skip MFA: " + ", ".join(f'{r["client_app"]} ({r["n"]})' for r in legacy),
-            url(f"{T}/signins", legacy=1))
-    noisy = q("SELECT upn, COUNT(*) n FROM signins WHERE tenant_id=? AND created>=? AND error_code<>0 "
-              "GROUP BY upn HAVING n>=10 ORDER BY n DESC", tid, since24)
-    if noisy:
-        add("fail_spike", "Medium", f"{len(noisy)} account(s) with 10+ failed sign-ins in 24 hours",
-            ", ".join(f'{r["upn"]} ({r["n"]})' for r in noisy[:5]), url(f"{T}/signins", status="fail", hours=24))
-    countries = q("SELECT country, COUNT(*) n FROM signins WHERE tenant_id=? AND created>=? AND error_code=0 "
-                  "AND country<>'' GROUP BY 1 ORDER BY 2 DESC", tid, since7)
-    if len(countries) > 1:
-        home = countries[0]["country"]
-        other = countries[1:]
-        add("foreign", "Medium", f"Successful sign-ins from {len(other)} country(ies) besides {home}",
-            ", ".join(f'{r["country"]} ({r["n"]})' for r in other[:8]), url(f"{T}/signins", status="ok", notcountry=home))
-    rules = q("SELECT COUNT(*) n FROM events WHERE tenant_id=? AND creation_time>=? AND operation IN "
-              "('New-InboxRule','Set-InboxRule','UpdateInboxRules')", tid, since7)[0]["n"]
-    if rules:
-        add("inbox_rules", "Medium", f"{rules} inbox rule change(s) in 7 days",
-            "Attackers hide mail with inbox rules. Check each one.", url(f"{T}/events", ops="inbox_rules"))
-    fwd = q("SELECT COUNT(*) n FROM events WHERE tenant_id=? AND creation_time>=? AND operation='Set-Mailbox' "
-            "AND (raw LIKE '%ForwardingSmtpAddress%' OR raw LIKE '%DeliverToMailboxAndForward%')", tid, since7)[0]["n"]
-    if fwd:
-        add("forwarding", "High", f"{fwd} mailbox forwarding change(s) in 7 days",
-            "Mail forwarding to outside addresses is a common data-theft step.", url(f"{T}/events", ops="forwarding"))
-    consent = q("SELECT COUNT(*) n FROM events WHERE tenant_id=? AND creation_time>=? AND operation LIKE 'Consent to application%'",
-                tid, since7)[0]["n"]
-    if consent:
-        add("consent", "Medium", f"{consent} app consent grant(s) in 7 days",
-            "Check that each app is one you expect.", url(f"{T}/events", ops="consent"))
-    stale = user_filter(p, "stale")
-    if stale:
-        add("stale", "Low", f"{len(stale)} enabled licensed account(s) with no sign-in for 90 days",
-            "Disable or unlicense unused accounts.", url(f"{T}/users", f="stale"))
-    sc = p["score"]
-    if sc and sc.get("maxScore") and pct(sc["currentScore"], sc["maxScore"]) < 50:
-        add("score", "Medium", f"Secure Score is {pct(sc['currentScore'], sc['maxScore'])}%",
-            f"{sc['currentScore']:.1f} of {sc['maxScore']:.1f}. The biggest gains are listed on the Secure Score page.",
-            f"{T}/score")
-    spare = [(s["skuPartNumber"], (s.get("prepaidUnits") or {}).get("enabled", 0) - s.get("consumedUnits", 0))
-             for s in p["skus"].values()]
-    spare = [(k, v) for k, v in spare if v > 0 and (k or "").upper() not in {"FLOW_FREE", "WINDOWS_STORE", "POWER_BI_STANDARD"}]
-    if spare:
-        add("spare_licenses", "Info", f"{sum(v for _, v in spare)} paid license(s) unassigned",
-            ", ".join(f"{k} ({v})" for k, v in spare), f"{T}/licenses")
-    last_run = q("SELECT finished, ok FROM runs WHERE tenant_id=? ORDER BY started DESC LIMIT 1", tid)
-    if not last_run or utcnow() - parse(last_run[0]["finished"]) > dt.timedelta(hours=1):
-        add("collector", "High", "Collector has not reported in over an hour",
-            "Audit data older than 7 days is lost if collection stops.", "/health")
-    elif not last_run[0]["ok"]:
-        add("collector_err", "Medium", "Last collector run had errors", "See the health page.", "/health")
-    out.sort(key=lambda f: SEV_ORDER[f["sev"]])
-    return out
-
-
-EVENT_OPS = {
-    "inbox_rules": ("Inbox rule changes", "operation IN ('New-InboxRule','Set-InboxRule','UpdateInboxRules')"),
-    "forwarding": ("Mailbox forwarding changes", "operation='Set-Mailbox' AND (raw LIKE '%ForwardingSmtpAddress%' "
-                                                 "OR raw LIKE '%DeliverToMailboxAndForward%')"),
-    "consent": ("App consent grants", "operation LIKE 'Consent to application%'"),
-}
+EVENT_OPS = {k: (F.EVENT_LABELS[k], v) for k, v in F.EVENT_RULES.items()}
 
 
 # ---------------------------------------------------------------- rendering helpers
@@ -303,7 +142,7 @@ def page(title, crumbs, body, sub=""):
         f'<a id="back" class="back" href="{e(up)}" title="Back to the page you came from (Esc)">&#8592;</a>'
     return f"""<!doctype html><html><head><meta charset="utf-8"><title>{e(title)} · m365tool</title>
 <meta name="viewport" content="width=device-width,initial-scale=1"><style>{CSS}</style></head><body>
-<header><b>m365tool</b><a href="/">All tenants</a><a href="/findings">All findings</a><a href="/health">Collector health</a>
+<header><b>m365tool</b><a href="/">All tenants</a><a href="/findings">All findings</a><a href="/alerts">Alerts</a><a href="/health">Collector health</a>
 <span class="sp"></span><span class="muted">dev · read-only · times UTC · Esc = back</span></header>
 <div class="crumbs">{cr}</div><main><div class="titlebar">{back}<h1>{e(title)}</h1></div>
 {f'<div class="sub">{sub}</div>' if sub else ''}{body}</main><script src="/static/nav.js"></script></body></html>"""
@@ -964,6 +803,60 @@ def p_score_one(tid, name):
     return page(pr.get("title") or name, tcrumbs(tid, (f"/t/{tid}/score", "Secure Score"), (None, pr.get("title") or name)), body)
 
 
+KIND_LABEL = {"new": "New finding", "escalated": "Severity raised", "evidence": "New activity",
+              "resolved": "Resolved", "failure": "Collector failure"}
+
+
+def p_alerts(params):
+    try:
+        q1("SELECT 1 FROM alerts LIMIT 1")
+    except Exception:
+        return page("Alerts", [("/", "All tenants"), (None, "Alerts")], '<div class="card muted">No alerts yet.</div>')
+    where, args = ["1=1"], []
+    for k, col in (("tenant", "al.tenant_id"), ("kind", "kind"), ("sev", "sev"), ("key", "key")):
+        if params.get(k):
+            where.append(f"{col}=?")
+            args.append(params[k])
+    if params.get("sent") == "no":
+        where.append("notify=1 AND delivered_at IS NULL")
+    w = " AND ".join(where)
+    n = q1(f"SELECT COUNT(*) FROM alerts al WHERE {w}", *args)
+    pg = int(params["page"]) if str(params.get("page", "")).isdigit() and int(params["page"]) > 0 else 1
+    rows = q(f"SELECT al.*, t.name tname FROM alerts al LEFT JOIN tenants t USING(tenant_id) WHERE {w} "
+             f"ORDER BY al.id DESC LIMIT ? OFFSET ?", *args, PAGE, (pg - 1) * PAGE)
+    keep = {k: v for k, v in params.items() if k != "page"}
+    waiting = q1("SELECT COUNT(*) FROM alerts WHERE notify=1 AND delivered_at IS NULL")
+    sent = q1("SELECT COUNT(*) FROM alerts WHERE delivered_at IS NOT NULL")
+
+    def delivery(r):
+        if not r["notify"]:
+            return '<span class="muted">below threshold, not sent</span>'
+        if r["delivered_at"]:
+            return f'Sent to {e(r["delivered_to"])} {when(r["delivered_at"])}'
+        if r["error"]:
+            return f'<span class="sev High">Failed</span> <span class="muted">{e(r["error"])}</span>'
+        return '<a href="/alerts?sent=no"><span class="sev Medium">Waiting</span></a> <span class="muted">no channel set up yet</span>'
+
+    def items(r):
+        its = [i for i in json.loads(r["new_items"] or "[]") if not re.match(r"^[0-9a-fA-F-]{30,}$", i)]
+        return e(", ".join(its[:6]) + (f" +{len(its) - 6}" if len(its) > 6 else ""))
+    trows = [(when(r["created"]),
+              a(f'/t/{r["tenant_id"]}', r["tname"]) if r["tname"] else '<span class="muted">system</span>',
+              f'<a href="{e(url("/alerts", **{**keep, "sev": r["sev"]}))}"><span class="sev {e(r["sev"])}">{e(r["sev"])}</span></a>',
+              a(url("/alerts", **{**keep, "kind": r["kind"]}), KIND_LABEL.get(r["kind"], r["kind"])),
+              a(r["link"] or "/", r["title"]) + f'<div class="muted">{e(r["detail"])}</div>',
+              items(r), a(url("/alerts", key=r["key"]), "history"), delivery(r)) for r in rows]
+    active = " · ".join(f"{e(k)} = {e(v)} ({a(url('/alerts', **{x: y for x, y in keep.items() if x != k}), 'remove')})"
+                        for k, v in keep.items())
+    body = '<div class="tiles">' + tile("Alerts recorded", f"{q1('SELECT COUNT(*) FROM alerts'):,}", "", "/alerts") + \
+        tile("Sent", f"{sent:,}") + tile("Waiting to send", f"{waiting:,}", "no channel set up" if waiting else "", url("/alerts", sent="no")) + \
+        "</div>" + (f'<div class="card">Filters: {active}</div>' if active else "") + pager("/alerts", keep, pg, n) + \
+        table(["Time", "Tenant", "Severity", "Change", "Finding", "New items", "", "Delivery"], trows, "No alerts.") + \
+        pager("/alerts", keep, pg, n)
+    return page("Alerts", [("/", "All tenants"), (None, "Alerts")], body,
+                "Every change in findings: new, severity raised, new activity, resolved. High and Critical are sent.")
+
+
 def p_health(_):
     runs = q("SELECT r.*, t.name FROM runs r LEFT JOIN tenants t USING(tenant_id) ORDER BY started DESC LIMIT 50")
     cur = q("SELECT c.*, t.name FROM cursor c LEFT JOIN tenants t USING(tenant_id) ORDER BY 1, 2")
@@ -989,6 +882,7 @@ ROUTES = [
     (r"/", lambda m, p: p_fleet(p)),
     (r"/health", lambda m, p: p_health(p)),
     (r"/findings", lambda m, p: p_all_findings(p)),
+    (r"/alerts", lambda m, p: p_alerts(p)),
     (rf"/t/{TID}", lambda m, p: p_tenant(m[1])),
     (rf"/t/{TID}/findings", lambda m, p: p_findings(m[1])),
     (rf"/t/{TID}/users", lambda m, p: p_users(m[1], p)),

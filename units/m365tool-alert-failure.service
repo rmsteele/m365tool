@@ -1,0 +1,14 @@
+[Unit]
+Description=m365tool: send an alert when the collector fails
+
+[Service]
+Type=oneshot
+User=deploy
+Group=deploy
+WorkingDirectory=/srv/m365tool/app
+ExecStart=/usr/bin/python3 /srv/m365tool/app/alerts.py failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/srv/m365tool/state
