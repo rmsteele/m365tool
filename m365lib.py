@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, tenant_id TEXT, content_
 CREATE INDEX IF NOT EXISTS ev_t_time ON events(tenant_id, creation_time);
 CREATE INDEX IF NOT EXISTS ev_t_wl_op ON events(tenant_id, workload, operation);
 CREATE INDEX IF NOT EXISTS ev_t_user ON events(tenant_id, user_id);
+CREATE INDEX IF NOT EXISTS ev_t_op_time ON events(tenant_id, operation, creation_time);
 CREATE TABLE IF NOT EXISTS signins (id TEXT PRIMARY KEY, tenant_id TEXT, created TEXT, upn TEXT, user_id TEXT,
     app TEXT, ip TEXT, city TEXT, country TEXT, error_code INTEGER, failure_reason TEXT, client_app TEXT,
     ca_status TEXT, risk_level TEXT, interactive INTEGER, raw TEXT);

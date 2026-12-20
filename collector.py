@@ -101,7 +101,9 @@ def collect_signins(c, t, tok):
 SNAPSHOTS = {
     "organization": (f"{G}/organization", None),
     "users": (f"{G}/users?$top=999&$select=id,displayName,userPrincipalName,mail,accountEnabled,userType,"
-              "assignedLicenses,createdDateTime,signInActivity,jobTitle,department", None),
+              "assignedLicenses,createdDateTime,signInActivity,jobTitle,department,passwordPolicies,"
+              "lastPasswordChangeDateTime,onPremisesSyncEnabled,creationType,usageLocation,externalUserState,"
+              "companyName,officeLocation,city,country", None),
     "groups": (f"{G}/groups?$top=999&$select=id,displayName,groupTypes,mailEnabled,securityEnabled,createdDateTime",
                None),
     "mfa": (f"{G}/reports/authenticationMethods/userRegistrationDetails?$top=999", None),

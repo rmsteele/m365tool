@@ -92,3 +92,18 @@ Console API key in `config/ai.env` (see `ai.env.example`). With either missing i
 
 Dashboard: each finding has its own page (`/t/<tenant>/finding/<key>`) with the analysis, steps, effect on
 users, and the token cost.
+
+## Reports (`reports.py`)
+
+172 reports in 16 categories (users, MFA, admins, licenses, groups, sign-ins, Conditional Access, Entra ID
+changes, Exchange admin, mailbox activity, SharePoint/OneDrive, sharing, Teams, security and compliance, Secure
+Score, tenant). Each is declared once in `reports.py` and rendered by the dashboard at `/t/<tenant>/reports`
+(catalog with live row counts) and `/t/<tenant>/report/<id>`; add `?format=csv` for a CSV download. Sign-in and
+audit reports take a time window (`w=1|7|30|90|all`); directory reports use the latest snapshot. Every cell
+that has more detail links to it, following the same Esc / back-arrow rule as the rest of the console.
+
+Adding a report is one line, for example:
+
+    ev("mbx_perms", "exchange", "Mailbox permissions added", "Full Access granted.", ["Add-MailboxPermission"])
+
+Reports with no data yet (Teams, DLP, sharing) fill in as the tenant produces those records.

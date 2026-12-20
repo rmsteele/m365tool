@@ -142,7 +142,7 @@ def page(title, crumbs, body, sub=""):
         f'<a id="back" class="back" href="{e(up)}" title="Back to the page you came from (Esc)">&#8592;</a>'
     return f"""<!doctype html><html><head><meta charset="utf-8"><title>{e(title)} · m365tool</title>
 <meta name="viewport" content="width=device-width,initial-scale=1"><style>{CSS}</style></head><body>
-<header><b>m365tool</b><a href="/">All tenants</a><a href="/findings">All findings</a><a href="/alerts">Alerts</a><a href="/health">Collector health</a>
+<header><b>m365tool</b><a href="/">All tenants</a><a href="/findings">All findings</a><a href="/reports">Reports</a><a href="/alerts">Alerts</a><a href="/health">Collector health</a>
 <span class="sp"></span><span class="muted">dev · read-only · times UTC · Esc = back</span></header>
 <div class="crumbs">{cr}</div><main><div class="titlebar">{back}<h1>{e(title)}</h1></div>
 {f'<div class="sub">{sub}</div>' if sub else ''}{body}</main><script src="/static/nav.js"></script></body></html>"""
@@ -241,7 +241,7 @@ def tenant_name(tid):
 def tabs(tid, on):
     items = [("", "Overview"), ("/findings", "Findings"), ("/users", "Users"), ("/signins", "Sign-ins"),
              ("/activity", "Activity"), ("/roles", "Admin roles"), ("/ca", "Conditional Access"),
-             ("/licenses", "Licenses"), ("/score", "Secure Score")]
+             ("/licenses", "Licenses"), ("/score", "Secure Score"), ("/reports", "Reports")]
     return '<nav class="tabs">' + "".join(
         f'<a class="{"on" if k == on else ""}" href="/t/{e(tid)}{k}">{e(v)}</a>' for k, v in items) + "</nav>"
 
@@ -423,6 +423,80 @@ def p_ai_text(tid, key, which):
         sub = "What would be sent if this finding were analyzed now. Nothing has been sent."
     return page("AI input", tcrumbs(tid, (f"{T}/findings", "Findings"), (f"{T}/finding/{key}", title), (None, "AI input")),
                 f"<pre>{e(text)}</pre>", sub)
+
+
+import csv, io
+import reports as RP
+
+
+def cell(c):
+    if isinstance(c, tuple):
+        t, h = c
+        return a(h, t) if h and t not in (None, "") else e(t if t not in (None, "") else "—")
+    return e(c if c not in (None, "") else "—")
+
+
+def wpills(base, keep, w):
+    return "".join(f'<a class="pill {"on" if w == k else ""}" href="{e(url(base, **{**keep, "w": k}))}">'
+                   f'{"All time" if k == "all" else f"Last {k} day" + ("" if k == "1" else "s")}</a>' for k in RP.WINDOWS)
+
+
+def p_reports(tid, params):
+    w = params.get("w") if params.get("w") in RP.WINDOWS else RP.DEFAULT_WINDOW
+    T = f"/t/{tid}"
+    qq = lambda sql, *a_: q(sql, *a_)
+    body = tabs(tid, "/reports") + f'<div>{wpills(f"{T}/reports", {}, w)}</div>'
+    body += '<div class="card">' + " · ".join(a(f"#{c}", t) for c, t in RP.CATEGORIES) + "</div>"
+    for cid, ctitle in RP.CATEGORIES:
+        rows = []
+        for r in (x for x in RP.R if x["cat"] == cid):
+            try:
+                n = RP.count(tid, r["id"], qq, w)
+            except Exception as ex:
+                n = f"error: {ex}"
+            rows.append((a(url(f"{T}/report/{r['id']}", w=w), r["title"]), e(r["desc"]),
+                         a(url(f"{T}/report/{r['id']}", w=w), f"{n:,}" if isinstance(n, int) else n),
+                         a(url(f"{T}/report/{r['id']}", w=w, format="csv"), "CSV")))
+        body += f'<h2 id="{cid}">{e(ctitle)}</h2>' + table(["Report", "What it shows", "Rows#", ""], rows)
+    return page("Reports", tcrumbs(tid, (None, "Reports")), body,
+                f"{len(RP.R)} reports. Time window applies to sign-in and audit reports; directory reports show the latest snapshot. "
+                "Audit data is kept from the day collection started.")
+
+
+def p_report(tid, rid, params):
+    if rid not in RP.BY_ID:
+        return None
+    r = RP.BY_ID[rid]
+    T = f"/t/{tid}"
+    w = params.get("w") if params.get("w") in RP.WINDOWS else RP.DEFAULT_WINDOW
+    qq = lambda sql, *a_: q(sql, *a_)
+    if params.get("format") == "csv":
+        cols, rows, _ = RP.run(tid, rid, qq, w)
+        buf = io.StringIO()
+        wr = csv.writer(buf)
+        wr.writerow(cols)
+        for row in rows:
+            wr.writerow([c[0] if isinstance(c, tuple) else c for c in row])
+        return ("csv", f"{rid}-{w}.csv", buf.getvalue())
+    pg = int(params["page"]) if str(params.get("page", "")).isdigit() and int(params["page"]) > 0 else 1
+    cols, rows, total = RP.run(tid, rid, qq, w, limit=PAGE, offset=(pg - 1) * PAGE)
+    base = f"{T}/report/{rid}"
+    keep = {"w": w}
+    cat = dict(RP.CATEGORIES)[r["cat"]]
+    top = (f'<div>{wpills(base, {}, w)}</div>' if RP.is_timed(r) else "") + \
+        f'<p>{total:,} row(s) · {a(url(base, w=w, format="csv"), "Download CSV")}</p>'
+    body = tabs(tid, "/reports") + top + pager(base, keep, pg, total) + \
+        table(cols, [tuple(cell(c) for c in row) for row in rows], "Nothing in this report for the selected window.") + \
+        pager(base, keep, pg, total)
+    return page(r["title"], tcrumbs(tid, (url(f"{T}/reports", w=w), "Reports"), (url(f"{T}/reports", w=w) + f"#{r['cat']}", cat),
+                                    (None, r["title"])), body, e(r["desc"]))
+
+
+def p_fleet_reports(params):
+    ts = q("SELECT tenant_id, name FROM tenants ORDER BY name")
+    rows = [(a(f"/t/{t['tenant_id']}/reports", t["name"]), a(f"/t/{t['tenant_id']}/reports", f"{len(RP.R)} reports ›")) for t in ts]
+    return page("Reports", [("/", "All tenants"), (None, "Reports")], table(["Tenant", ""], rows),
+                "Pick a tenant. Cross-tenant reports come next.")
 
 
 def p_users(tid, params):
@@ -941,10 +1015,13 @@ ROUTES = [
     (r"/health", lambda m, p: p_health(p)),
     (r"/findings", lambda m, p: p_all_findings(p)),
     (r"/alerts", lambda m, p: p_alerts(p)),
+    (r"/reports", lambda m, p: p_fleet_reports(p)),
     (rf"/t/{TID}", lambda m, p: p_tenant(m[1])),
     (rf"/t/{TID}/findings", lambda m, p: p_findings(m[1])),
     (rf"/t/{TID}/finding/([a-z_]{{1,40}})", lambda m, p: p_finding(m[1], m[2])),
     (rf"/t/{TID}/finding/([a-z_]{{1,40}})/ai-(sent|preview)", lambda m, p: p_ai_text(m[1], m[2], m[3])),
+    (rf"/t/{TID}/reports", lambda m, p: p_reports(m[1], p)),
+    (rf"/t/{TID}/report/([a-z0-9_]{{1,40}})", lambda m, p: p_report(m[1], m[2], p)),
     (rf"/t/{TID}/users", lambda m, p: p_users(m[1], p)),
     (rf"/t/{TID}/user/([0-9a-f-]{{36}})", lambda m, p: p_user(m[1], m[2])),
     (rf"/t/{TID}/signins", lambda m, p: p_signins(m[1], p)),
@@ -967,10 +1044,12 @@ ROUTES = [(re.compile(r + "$"), f) for r, f in ROUTES]
 class Handler(BaseHTTPRequestHandler):
     server_version = "m365tool-dev"
 
-    def send(self, code, body, ctype="text/html; charset=utf-8"):
+    def send(self, code, body, ctype="text/html; charset=utf-8", filename=None):
         b = body.encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Content-Length", str(len(b)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -997,6 +1076,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(500, page("Error", [("/", "All tenants")], f"<pre>{e(repr(ex))}</pre>"))
                 if out is None:
                     return self.send(404, page("Not found", [("/", "All tenants")], "That item is not in the latest data."))
+                if isinstance(out, tuple) and out[0] == "csv":
+                    return self.send(200, out[2], "text/csv; charset=utf-8", filename=out[1])
                 return self.send(200, out)
         self.send(404, page("Not found", [("/", "All tenants")], "No such page."))
 
