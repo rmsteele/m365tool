@@ -34,7 +34,7 @@ def inventory(conn, t):
     if not org:
         raise RuntimeError("no organization snapshot yet (the collector takes one hourly)")
     started = time.time()
-    env = {**os.environ, "NO_COLOR": "1", "POWERSHELL_TELEMETRY_OPTOUT": "1"}
+    env = {**os.environ, "NO_COLOR": "1", "POWERSHELL_TELEMETRY_OPTOUT": "1", "TZ": "UTC"}   # Exchange reads dates as local time
     p = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", SCRIPT, "-AppId", t["client_id"],
                         "-Organization", org, "-CertFile", t["crt"], "-KeyFile", t["key"]],
                        capture_output=True, text=True, timeout=1800, env=env)
