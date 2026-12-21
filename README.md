@@ -12,6 +12,9 @@ MSP-first Microsoft 365 security monitoring: collect each tenant's audit log, si
 | `dashboard.py` | Read-only drill-down web console on 127.0.0.1:8443: all tenants → tenant → category → item → raw record |
 | `findings.py` | Posture model and rule checks, shared by the dashboard and the alert engine |
 | `alerts.py` | Alert engine: new, escalated, new-activity and resolved findings; Teams (Workflows webhook) and SMTP delivery; collector-failure hook |
+| `version.py` | Version and build number (`python3 version.py stamp` on every deploy) |
+| `icons.py`, `static/` | Icon pack: app icon, line icons for menus and tabs, PNG and .ico files, The Steele Group logo |
+| `tools/make_icons.py` | Redraws the PNG and .ico files from `icons.py` (run on a Windows PC; uses Edge) |
 | `units/` | systemd units: collector service + 15-minute timer, dashboard service, collector-failure alert (hardened, run as `deploy`) |
 | `tools/testpull.py` | Read-only smoke test of the app registration and permissions |
 | `tools/startfeeds.py` | One-time: start the four audit feed subscriptions for a tenant |
@@ -39,6 +42,15 @@ Alerts at or above `ALERT_MIN_SEVERITY` (default High) go to the channels in `co
 python3 alerts.py preview   # what would be sent; sends nothing
 python3 alerts.py test      # one test message to each configured channel
 ```
+
+## Version and build number
+
+Format `Major.Minor.Patch.Build`, the same scheme as our other tools. `Major.Minor.Patch` is set by hand in
+`version.py` when releasing. The build number is automatic: YYDDD (two-digit year + day of the year), so
+`0.1.0.26355` was built on December 21, 2026. Every deploy runs `python3 version.py stamp`, which writes that
+day's number into `BUILD` (not in git, like any build output); without a `BUILD` file the date of the newest
+program file is used. The dashboard shows it in the header, the About box (header → About) and Collector health.
+Release name: `m365tool-v0.1.0-Build26355`.
 
 ## Layout on the dev VM
 

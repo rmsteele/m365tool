@@ -4,9 +4,11 @@
 Levels: all tenants -> one tenant -> category -> item -> raw record.
 Listens on 127.0.0.1 only; reach it through an SSH tunnel.
 """
-import collections, datetime as dt, hmac, html, json, re, secrets, sys, threading, urllib.parse
+import collections, datetime as dt, hmac, html, json, os, re, secrets, sys, threading, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from m365lib import db, parse, utcnow
+import icons as IC, version as V
+from icons import icon
 
 HOST, PORT = "127.0.0.1", 8443
 PAGE = 100
@@ -115,7 +117,7 @@ nav.cattabs a{padding:5px 10px;background:#fff;border:1px solid #c9d4e3;color:va
 nav.cattabs a.on{background:var(--teal);border-color:var(--teal);color:#fff}nav.cattabs .muted{font-size:11px}
 nav.cattabs a.on .muted{color:#ccfbf1}
 form.msearch{max-width:760px}form.msearch label input[type=text]{display:block;margin-top:3px}form.msearch .dates{display:flex;gap:16px}form.msearch input[type=date]{padding:5px 8px;
-border:1px solid var(--line);border-radius:6px;font:inherit}.ico{font-size:15px}.msg.bad{border-color:#f5b5ae}
+border:1px solid var(--line);border-radius:6px;font:inherit}.msg.bad{border-color:#f5b5ae}
 form.rfind{display:flex;gap:8px;align-items:center;margin:8px 0}form.rfind input{flex:1;max-width:520px;padding:6px 8px;
 border:1px solid var(--line);border-radius:6px;font:inherit}
 .bar{height:8px;background:var(--accent);border-radius:4px;min-width:2px}.muted{color:var(--muted)}
@@ -139,6 +141,17 @@ form.set legend{font-weight:650;padding:0 6px}.btn{font:inherit;padding:6px 14px
 background:var(--accent);color:#fff;cursor:pointer;margin:12px 8px 0 0}.btn.sec{background:#fff;color:var(--accent)}.btn:hover{filter:brightness(.92)}
 .msg{padding:10px 14px;border-radius:8px;margin-bottom:12px;background:#e0ecfb;color:var(--navy);border:1px solid #c3d6f2}.msg.ok{background:#dcfae6;color:#05603a}.msg.bad{background:#fee4e2;color:#912018}
 .radio{display:block;margin:4px 0}.radio input{margin-right:6px}form.inline{display:inline}
+.i{width:16px;height:16px;flex:none;vertical-align:-3px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+header a,nav.tabs a,.btn{display:inline-flex;align-items:center;gap:6px}header a .i{opacity:.85}legend .i{margin-right:6px}
+header a.brand{color:#fff;gap:8px}header a.brand:hover{text-decoration:none}header .ilogo{width:26px;height:26px}
+header .ver{color:#aab6cc;font-size:12px}.ico .i{width:17px;height:17px;vertical-align:-4px;color:var(--navy)}
+.ico.k-sophos .i,.ico.k-quarantine .i,.ico.k-purged .i,.ico.k-deleted .i{color:var(--crit)}.ico.k-verdict .i{color:var(--teal)}
+dialog.about{border:0;border-radius:12px;padding:0;width:500px;max-width:calc(100vw - 32px);box-shadow:0 20px 60px rgba(16,24,40,.35)}
+dialog.about::backdrop{background:rgba(15,23,42,.55)}
+.aboutbox{background:#fff;color:#1b2333;padding:30px;text-align:center}.aboutbox .name{display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:20px}
+.aboutbox .name svg{width:48px;height:48px}.aboutbox .name b{font-size:32px;color:var(--navy)}.aboutbox .line{display:block;width:max-content;max-width:100%;margin:0 auto 5px;font-size:13px}
+.aboutbox .desc{font-size:14px;margin-bottom:15px}.aboutbox .lic{color:var(--muted);margin-bottom:15px}
+.aboutbox img{display:block;margin:30px auto 20px;max-width:50%;height:auto}.aboutbox .btn{width:100px;justify-content:center;margin:0}
 .titlebar{display:flex;align-items:center;gap:12px}.back{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:8px;border:1px solid var(--line);background:var(--card);font-size:20px;color:var(--ink)}.back:hover{border-color:var(--accent);text-decoration:none}svg a rect:hover{opacity:.75}.pager{margin:10px 0}.pager a{margin-right:12px}
 """
 
@@ -153,11 +166,33 @@ NAV_JS = """(function(){
     else if (b) { location.href = b.getAttribute('href'); }
   }
   document.addEventListener('keydown', function(ev){
+    if (document.querySelector('dialog[open]')) return;       // Esc closes the open dialog instead
     if (ev.key === 'Escape' && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey) { ev.preventDefault(); goBack(); }
   });
   if (b) b.addEventListener('click', function(ev){
     if (ev.button === 0 && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) { ev.preventDefault(); goBack(); }
   });
+})();
+/* About box: opens over the current page; OK, Esc or a click outside closes it. The logo is sized to half the
+   widest line of text, as in our desktop tools. */
+(function(){
+  var d = document.getElementById('about'), l = document.getElementById('aboutlink');
+  if (!d || !d.showModal) return;
+  function fit(){
+    var w = 0; d.querySelectorAll('.aboutbox .line').forEach(function(x){ w = Math.max(w, x.getBoundingClientRect().width); });
+    var img = d.querySelector('img.logo'); if (img && w) img.style.maxWidth = Math.round(w / 2) + 'px';
+  }
+  function open(ev){ if (ev) ev.preventDefault(); d.showModal(); fit(); document.getElementById('aboutok').focus(); }
+  if (l) l.addEventListener('click', function(ev){ if (ev.button === 0 && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) open(ev); });
+  document.querySelectorAll('header a.ver').forEach(function(v){ v.addEventListener('click', open); });
+  document.getElementById('aboutok').addEventListener('click', function(){ d.close(); });
+  d.addEventListener('click', function(ev){ if (ev.target === d) d.close(); });
+})();
+(function(){
+  var img = document.querySelector('main .aboutbox img.logo');
+  if (!img) return;
+  var w = 0; document.querySelectorAll('main .aboutbox .line').forEach(function(x){ w = Math.max(w, x.getBoundingClientRect().width); });
+  if (w) img.style.maxWidth = Math.round(w / 2) + 'px';
 })();
 /* Mail threat banner: flashes on every page while a suspicious rule or forward is open. "Hide for 15 min" hides it in
    this browser only; it comes back after 15 minutes, or at once when a new threat appears, until all are resolved. */
@@ -245,20 +280,42 @@ def mail_banner(s):
             f'<button id="mthide" type="button">Hide for 15 min</button></div>')
 
 
+ICON_LINKS = ('<link rel="icon" type="image/svg+xml" href="/static/m365tool.svg"><link rel="icon" sizes="any" href="/favicon.ico">'
+              '<link rel="apple-touch-icon" href="/static/m365tool-180.png"><link rel="manifest" href="/static/m365tool.webmanifest">')
+
+
+def about_box(dialog=False):
+    """Same layout as our desktop tools' About box: icon and name, description, version, build date, license,
+    copyright, The Steele Group logo (half as wide as the widest line), OK."""
+    ok = ('<button class="btn" id="aboutok" type="button">OK</button>' if dialog else
+          '<a class="btn" href="/">OK</a>')
+    return (f'<div class="aboutbox"><div class="name">{icon("app", "")}<b>{e(V.PRODUCT)}</b></div>'
+            f'<span class="line desc">{e(V.DESCRIPTION)}</span><span class="line">{e(V.display_version())}</span>'
+            f'<span class="line">{e(V.display_build_date())}</span><span class="line lic">{e(V.LICENSE)}</span>'
+            f'<span class="line">{e(V.COPYRIGHT)}</span>'
+            f'<img class="logo" src="/static/SteeleGroupLogo.png" alt="{e(V.COMPANY)}" width="600" height="150">{ok}</div>')
+
+
+def p_about(_):
+    return page("About m365tool", [("/", "All tenants"), (None, "About")],
+                f'<div class="card" style="max-width:500px;padding:0;overflow:hidden">{about_box()}</div>')
+
+
 def page(title, crumbs, body, sub="", refresh=None):
     cr = '<span>›</span>'.join(a(h, t) if h else e(t) for h, t in crumbs)
     parents = [h for h, _ in crumbs if h]
     up = parents[-1] if parents else "/"
     back = "" if title == "All tenants" and len(crumbs) == 1 else \
-        f'<a id="back" class="back" href="{e(up)}" title="Back to the page you came from (Esc)">&#8592;</a>'
+        f'<a id="back" class="back" href="{e(up)}" title="Back to the page you came from (Esc)">{icon("back", label="Back")}</a>'
     mts = mail_threat_summary()
     badge = f'<span class="badge">{mts["count"]}</span>' if mts["count"] else ""
     return f"""<!doctype html><html><head><meta charset="utf-8"><title>{e(title)} · m365tool</title>
-<meta name="viewport" content="width=device-width,initial-scale=1">{f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh else ""}<style>{CSS}</style></head><body>
-<header><b>m365tool</b><a href="/">All tenants</a><a href="/findings">All findings</a><a href="/mail-threats">Mail threats{badge}</a><a href="/reports">Reports</a><a href="/alerts">Alerts</a><a href="/health">Collector health</a><a href="/settings">Settings</a>
-<span class="sp"></span><span class="muted">dev · tenant read-only · times UTC · Esc = back</span></header>
+<meta name="viewport" content="width=device-width,initial-scale=1">{f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh else ""}{ICON_LINKS}<style>{CSS}</style></head><body>
+{IC.sprite()}<header><a class="brand" href="/" title="{e(V.PRODUCT)} {e(V.display_version())}">{icon("app", "ilogo")}<b>m365tool</b></a>
+<a href="/">{icon("tenants")}All tenants</a><a href="/findings">{icon("findings")}All findings</a><a href="/mail-threats">{icon("mailthreat")}Mail threats{badge}</a><a href="/reports">{icon("reports")}Reports</a><a href="/alerts">{icon("alerts")}Alerts</a><a href="/health">{icon("health")}Collector health</a><a href="/settings">{icon("settings")}Settings</a><a id="aboutlink" href="/about">{icon("about")}About</a>
+<span class="sp"></span><span class="muted">dev · tenant read-only · times UTC · Esc = back</span><a class="ver" href="/about" title="About m365tool">v{e(V.SHORT)} · Build {V.BUILD}</a></header>
 {mail_banner(mts)}<div class="crumbs">{cr}</div><main><div class="titlebar">{back}<h1>{e(title)}</h1></div>
-{f'<div class="sub">{sub}</div>' if sub else ''}{body}</main><script src="/static/nav.js"></script></body></html>"""
+{f'<div class="sub">{sub}</div>' if sub else ''}{body}</main><dialog id="about" class="about" aria-label="About m365tool">{about_box(True)}</dialog><script src="/static/nav.js"></script></body></html>"""
 
 
 def tile(k, v, s="", href=None):
@@ -352,12 +409,12 @@ def tenant_name(tid):
 
 
 def tabs(tid, on):
-    items = [("", "Overview"), ("/findings", "Findings"), ("/users", "Users"), ("/signins", "Sign-ins"),
-             ("/activity", "Activity"), ("/roles", "Admin roles"), ("/ca", "Conditional Access"),
-             ("/licenses", "Licenses"), ("/score", "Secure Score"), ("/reports", "Reports"), ("/mail-search", "Find email"),
-             ("/mail-gateway", "Email gateway")]
+    items = [("", "Overview", "overview"), ("/findings", "Findings", "findings"), ("/users", "Users", "users"),
+             ("/signins", "Sign-ins", "signins"), ("/activity", "Activity", "activity"), ("/roles", "Admin roles", "roles"),
+             ("/ca", "Conditional Access", "ca"), ("/licenses", "Licenses", "licenses"), ("/score", "Secure Score", "score"),
+             ("/reports", "Reports", "reports"), ("/mail-search", "Find email", "search"), ("/mail-gateway", "Email gateway", "gateway")]
     return '<nav class="tabs">' + "".join(
-        f'<a class="{"on" if k == on else ""}" href="/t/{e(tid)}{k}">{e(v)}</a>' for k, v in items) + "</nav>"
+        f'<a class="{"on" if k == on else ""}" href="/t/{e(tid)}{k}">{icon(i)}{e(v)}</a>' for k, v, i in items) + "</nav>"
 
 
 def tcrumbs(tid, *more):
@@ -565,7 +622,7 @@ def p_reports(tid, params):
     per = collections.Counter(r["cat"] for r in RP.R)
     strip = '<nav class="tabs cattabs">' + "".join(
         f'<a class="{"on" if c == cat and not find else ""}" href="{e(url(f"{T}/reports", cat=c, w=w))}">'
-        f'{e(t)} <span class="muted">{per[c]}</span></a>' for c, t in RP.CATEGORIES) + "</nav>"
+        f'{icon(IC.CATEGORY_ICON.get(c, "reports"))}{e(t)} <span class="muted">{per[c]}</span></a>' for c, t in RP.CATEGORIES) + "</nav>"
     box = (f'<form class="rfind" method="get" action="{e(T)}/reports"><input type="hidden" name="w" value="{e(w)}">'
            f'<input type="search" name="find" value="{e(find)}" placeholder="Find a report in every tab, e.g. forward, delete, admin">'
            f'<button class="btn" type="submit">Find</button>'
@@ -1137,7 +1194,8 @@ def p_health(_):
              "OK" if r["ok"] else f'<span class="sev High">Error</span> <span class="muted">{e(r["error"])}</span>') for r in runs])
     totals = '<div class="tiles">' + tile("Audit events stored", f'{q1("SELECT COUNT(*) FROM events"):,}') + \
         tile("Sign-ins stored", f'{q1("SELECT COUNT(*) FROM signins"):,}') + tile("Audit blobs", f'{q1("SELECT COUNT(*) FROM blobs"):,}') + \
-        tile("Last run", ago(q1("SELECT MAX(finished) FROM runs"))) + "</div>"
+        tile("Last run", ago(q1("SELECT MAX(finished) FROM runs"))) + \
+        tile("m365tool version", V.SHORT, f"Build {V.BUILD} · {e(V.display_build_date())}", "/about") + "</div>"
     return page("Collector health", [("/", "All tenants"), (None, "Collector health")], totals + body,
                 "The collector runs every 15 minutes. Microsoft keeps audit feed content for 7 days.")
 
@@ -1317,8 +1375,14 @@ def p_mail_search(tid, params):
     return page("Find email", crumbs, body)
 
 
-KIND_ICON = {"sent": "✉", "transport": "→", "verdict": "🛡", "quarantine": "⛔", "sophos": "⛔", "opened": "👁", "moved": "↪", "deleted": "🗑",
-             "purged": "✖", "outside": "🌐", "created": "✎", "changed": "✎", "other": "•"}
+KIND_LABEL = {"sent": "Sent", "transport": "Passed on", "verdict": "Scanned", "quarantine": "Quarantined", "sophos": "Sophos Email",
+              "opened": "Opened", "moved": "Moved", "deleted": "Deleted", "purged": "Purged", "outside": "Left the organization",
+              "created": "Created", "changed": "Changed", "other": "Other"}
+
+
+def kind_icon(k):
+    k = k if k in KIND_LABEL else "other"
+    return f'<span class="ico k-{k}" title="{e(KIND_LABEL[k])}">{icon("created" if k == "changed" else k, label=KIND_LABEL[k])}</span>'
 
 
 def p_message(tid, params):
@@ -1356,7 +1420,7 @@ def p_message(tid, params):
     for s in h["steps"]:
         link = s.get("link")
         rec = a(link, s.get("link_text") or "Record") if link else ""
-        steps.append((e(MT.fmt_time(s["time"]).replace(" UTC", "")), f'<span class="ico">{KIND_ICON.get(s["kind"], "•")}</span>',
+        steps.append((e(MT.fmt_time(s["time"]).replace(" UTC", "")), kind_icon(s["kind"]),
                       who(s["who"]), e(s["text"]), rec))
     body += "<h2>Step by step</h2>" + table(["When (UTC)", "", "Who", "What happened", ""], steps,
                                             "No steps found for this message.")
@@ -1512,14 +1576,14 @@ def p_settings(params):
         "SELECT 1 FROM sqlite_master WHERE name='alerts'") else 0
     form = f'''<form class="set" method="post" action="/settings/email">{hidden()}
 <div class="card">{status_line} {f"{pending} alert(s) are waiting and will be sent on the next collector run." if pending else ""}</div>
-<fieldset><legend>Email alerts</legend>
+<fieldset><legend>{icon("email")}Email alerts</legend>
 {radio("EMAIL_METHOD", "off", "Off", meth)}
 {radio("EMAIL_METHOD", "relay", "SMTP relay or mail server (for example SMTPRelay365)", meth)}
 {radio("EMAIL_METHOD", "oauth", "Microsoft 365 mailbox, signed in with Microsoft (OAuth)", meth)}
 {inp("SMTP_TO", "Send alerts to", "one or more addresses, separated by commas", "text", "operator@example.com")}
 <label for="sev">Send alerts at or above</label><select id="sev" name="ALERT_MIN_SEVERITY">{sev}</select>
 </fieldset>
-<fieldset><legend>SMTP relay settings</legend>
+<fieldset><legend>{icon("relay")}SMTP relay settings</legend>
 {inp("SMTP_HOST", "Host", "name or IP address the VM can reach")}
 {inp("SMTP_PORT", "Port")}
 <label for="secu">Connection security</label><select id="secu" name="SMTP_SECURITY">{secs}</select>
@@ -1528,7 +1592,7 @@ def p_settings(params):
 <label class="radio"><input type="checkbox" name="SMTP_PASSWORD_CLEAR" value="1">Remove the saved password</label>
 {inp("SMTP_FROM", "From address", "", "text", "m365tool@example.com")}
 </fieldset>
-<fieldset><legend>Microsoft 365 (OAuth)</legend>
+<fieldset><legend>{icon("cloud")}Microsoft 365 (OAuth)</legend>
 {inp("OAUTH_CLIENT_ID", "App (client) ID", "of the m365tool mail app registration", "text", "00000000-0000-0000-0000-000000000000")}
 <p class="muted">{conn_state} Save first, then use "Sign in with Microsoft" below.</p>
 </fieldset>
@@ -1574,7 +1638,7 @@ def sophos_settings(c):
 alerts. m365tool only ever reads from Sophos. Its requests are the sign-in, GET requests, and Sophos's quarantine
 search (a POST that only searches). It never releases, deletes or claws back mail.</p>
 <div class="card">{state}</div>{sophos_links(st)}
-<form class="set" method="post" action="/settings/sophos">{hidden()}<fieldset><legend>Sophos API credential</legend>
+<form class="set" method="post" action="/settings/sophos">{hidden()}<fieldset><legend>{icon("sophos")}Sophos API credential</legend>
 <label for="SOPHOS_CLIENT_ID">Client ID</label><input id="SOPHOS_CLIENT_ID" name="SOPHOS_CLIENT_ID" type="text" value="{e(cid)}" autocomplete="off">
 <label for="SOPHOS_CLIENT_SECRET">Client secret <span class="hint">stored on the VM's encrypted disk; never shown again</span></label>
 <input id="SOPHOS_CLIENT_SECRET" name="SOPHOS_CLIENT_SECRET" type="password" value="" placeholder="{e(ph)}" autocomplete="off">
@@ -1616,7 +1680,7 @@ def sophos_links(st):
         else:
             copy = f'<span class="sev High">Failed</span> {e(ago(lc["taken"]))}: {e(str(lc.get("error"))[:200])}'
         rows.append((e(t["name"] or tid), sel, copy))
-    return (f'<form class="set" method="post" action="/settings/sophos/link">{hidden()}<fieldset><legend>Which Sophos customer '
+    return (f'<form class="set" method="post" action="/settings/sophos/link">{hidden()}<fieldset><legend>{icon("link")}Which Sophos customer '
             f'is each tenant</legend>' + table(["Microsoft 365 tenant", "Sophos customer", "Last copy"], rows) +
             '</fieldset><button class="btn" type="submit">Save links and copy now</button></form>')
 
@@ -1817,6 +1881,7 @@ TID = r"([0-9a-f-]{36})"
 ROUTES = [
     (r"/", lambda m, p: p_fleet(p)),
     (r"/health", lambda m, p: p_health(p)),
+    (r"/about", lambda m, p: p_about(p)),
     (r"/findings", lambda m, p: p_all_findings(p)),
     (r"/alerts", lambda m, p: p_alerts(p)),
     (r"/reports", lambda m, p: p_fleet_reports(p)),
@@ -1852,21 +1917,31 @@ ROUTES = [
 ROUTES = [(re.compile(r + "$"), f) for r, f in ROUTES]
 
 
-class Handler(BaseHTTPRequestHandler):
-    server_version = "m365tool-dev"
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+STATIC_FILES = {"favicon.ico": "image/x-icon", "SteeleGroupLogo.png": "image/png",
+                **{f"m365tool-{n}.png": "image/png" for n in (16, 32, 48, 64, 128, 180, 192, 256, 512)}}
+MANIFEST = json.dumps({"name": "m365tool", "short_name": "m365tool", "description": V.DESCRIPTION, "start_url": "/",
+                       "display": "standalone", "background_color": "#eef2f6", "theme_color": "#14213d",
+                       "icons": [{"src": "/static/m365tool.svg", "sizes": "any", "type": "image/svg+xml"},
+                                 {"src": "/static/m365tool-192.png", "sizes": "192x192", "type": "image/png"},
+                                 {"src": "/static/m365tool-512.png", "sizes": "512x512", "type": "image/png"}]})
 
-    def send(self, code, body, ctype="text/html; charset=utf-8", filename=None):
-        b = body.encode()
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = f"m365tool/{V.SHORT}"
+
+    def send(self, code, body, ctype="text/html; charset=utf-8", filename=None, cache=False):
+        b = body if isinstance(body, bytes) else body.encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         if filename:
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Content-Length", str(len(b)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "max-age=3600" if cache else "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; "
-                         "style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; "
+                         "style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; "
                          "form-action 'self' https://login.microsoftonline.com")
         self.send_header("Referrer-Policy", "same-origin")
         self.end_headers()
@@ -1917,6 +1992,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.redirect(oauth_callback({k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}))
         if u.path == "/static/nav.js":
             return self.send(200, NAV_JS, "application/javascript; charset=utf-8")
+        if u.path == "/static/m365tool.svg":
+            return self.send(200, IC.APP_SVG, "image/svg+xml", cache=True)
+        if u.path == "/static/m365tool.webmanifest":
+            return self.send(200, MANIFEST, "application/manifest+json", cache=True)
+        name = "favicon.ico" if u.path == "/favicon.ico" else u.path[8:] if u.path.startswith("/static/") else None
+        if name in STATIC_FILES:
+            try:
+                with open(os.path.join(STATIC_DIR, name), "rb") as fh:
+                    return self.send(200, fh.read(), STATIC_FILES[name], cache=True)
+            except OSError:
+                return self.send(404, "Not found.", "text/plain; charset=utf-8")
         if u.path == "/api/mail-threats":
             return self.send(200, json.dumps(mail_threat_summary()), "application/json; charset=utf-8")
         params = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}

@@ -27,3 +27,6 @@ recovery-key*
 __pycache__/
 *.pyc
 .venv/
+
+# Build number, written on each deploy by version.py stamp
+BUILD
