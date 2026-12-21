@@ -2,7 +2,8 @@
 """Exchange Online inventory: every inbox rule (hidden ones too), mailbox forwarding, mail flow rules and the
 auto-forwarding policies, read app-only and READ-ONLY through exo_inventory.ps1 (PowerShell 7 + Microsoft's
 ExchangeOnlineManagement module). Stored as the snapshot kind "exo"; feeds mailrules.inventory() and the
-"Mail rules" reports. Runs hourly from m365tool-exo.timer, then lets the alert engine evaluate.
+"Mail rules" reports. Then copies new message trace rows (mailtrace.collect) for Find email and the Mail flow
+reports. Runs hourly from m365tool-exo.timer, then lets the alert engine evaluate.
 
 Needs, per tenant: the Office 365 Exchange Online application permission Exchange.ManageAsApp (admin consent) and the
 read-only Exchange roles given to the app (see README, "Exchange rule inventory").
@@ -69,6 +70,17 @@ def run():
                 log.warning("  %s", e[:300])
             import mailrules
             mailrules.inventory(conn, t["tenant_id"], data)
+            try:
+                import mailtrace
+                log.info("tenant %s: %d message trace rows copied", t["tenant_id"][:8], mailtrace.collect(conn, t["tenant_id"]))
+            except Exception as ex:
+                log.error("tenant %s: message trace copy failed: %s", t["tenant_id"][:8], ex)
+            finally:
+                try:
+                    import mailtrace
+                    mailtrace.stop_all()
+                except Exception:
+                    pass
         except Exception as ex:
             log.error("tenant %s: Exchange inventory failed: %s", t["tenant_id"][:8], ex)
             conn.execute("INSERT INTO snapshots (tenant_id, kind, taken, ok, data) VALUES (?,?,?,0,?) "

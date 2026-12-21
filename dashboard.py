@@ -107,6 +107,11 @@ td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}.tw{border:1px soli
 .Info{background:var(--info)}.okb{background:var(--ok)}
 .pill{display:inline-block;border:1px solid var(--line);border-radius:12px;padding:2px 10px;margin:0 6px 6px 0;color:var(--ink)}
 .pill.on{background:var(--ink);color:#fff;border-color:var(--ink)}
+nav.cattabs{margin-top:6px}nav.cattabs a{padding:6px 10px}nav.cattabs .muted{font-size:11px}
+form.msearch{max-width:760px}form.msearch label input[type=text]{display:block;margin-top:3px}form.msearch .dates{display:flex;gap:16px}form.msearch input[type=date]{padding:5px 8px;
+border:1px solid var(--line);border-radius:6px;font:inherit}.ico{font-size:15px}.msg.bad{border-color:#d92d20;color:#b42318}
+form.rfind{display:flex;gap:8px;align-items:center;margin:8px 0}form.rfind input{flex:1;max-width:520px;padding:6px 8px;
+border:1px solid var(--line);border-radius:6px;font:inherit}
 .bar{height:8px;background:var(--accent);border-radius:4px;min-width:2px}.muted{color:var(--muted)}
 pre{background:#0b1020;color:#d1e0ff;padding:14px;border-radius:8px;overflow:auto;font-size:12px;line-height:1.4}
 .legend span{display:inline-flex;align-items:center;gap:5px;margin-right:14px;font-size:12px;color:var(--muted)}
@@ -234,7 +239,7 @@ def mail_banner(s):
             f'<button id="mthide" type="button">Hide for 15 min</button></div>')
 
 
-def page(title, crumbs, body, sub=""):
+def page(title, crumbs, body, sub="", refresh=None):
     cr = '<span>›</span>'.join(a(h, t) if h else e(t) for h, t in crumbs)
     parents = [h for h, _ in crumbs if h]
     up = parents[-1] if parents else "/"
@@ -243,7 +248,7 @@ def page(title, crumbs, body, sub=""):
     mts = mail_threat_summary()
     badge = f'<span class="badge">{mts["count"]}</span>' if mts["count"] else ""
     return f"""<!doctype html><html><head><meta charset="utf-8"><title>{e(title)} · m365tool</title>
-<meta name="viewport" content="width=device-width,initial-scale=1"><style>{CSS}</style></head><body>
+<meta name="viewport" content="width=device-width,initial-scale=1">{f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh else ""}<style>{CSS}</style></head><body>
 <header><b>m365tool</b><a href="/">All tenants</a><a href="/findings">All findings</a><a href="/mail-threats">Mail threats{badge}</a><a href="/reports">Reports</a><a href="/alerts">Alerts</a><a href="/health">Collector health</a><a href="/settings">Settings</a>
 <span class="sp"></span><span class="muted">dev · tenant read-only · times UTC · Esc = back</span></header>
 {mail_banner(mts)}<div class="crumbs">{cr}</div><main><div class="titlebar">{back}<h1>{e(title)}</h1></div>
@@ -343,7 +348,7 @@ def tenant_name(tid):
 def tabs(tid, on):
     items = [("", "Overview"), ("/findings", "Findings"), ("/users", "Users"), ("/signins", "Sign-ins"),
              ("/activity", "Activity"), ("/roles", "Admin roles"), ("/ca", "Conditional Access"),
-             ("/licenses", "Licenses"), ("/score", "Secure Score"), ("/reports", "Reports")]
+             ("/licenses", "Licenses"), ("/score", "Secure Score"), ("/reports", "Reports"), ("/mail-search", "Find email")]
     return '<nav class="tabs">' + "".join(
         f'<a class="{"on" if k == on else ""}" href="/t/{e(tid)}{k}">{e(v)}</a>' for k, v in items) + "</nav>"
 
@@ -547,22 +552,42 @@ def p_reports(tid, params):
     w = params.get("w") if params.get("w") in RP.WINDOWS else RP.DEFAULT_WINDOW
     T = f"/t/{tid}"
     qq = lambda sql, *a_: q(sql, *a_)
-    body = tabs(tid, "/reports") + f'<div>{wpills(f"{T}/reports", {}, w)}</div>'
-    body += '<div class="card">' + " · ".join(a(f"#{c}", t) for c, t in RP.CATEGORIES) + "</div>"
-    for cid, ctitle in RP.CATEGORIES:
-        rows = []
-        for r in (x for x in RP.R if x["cat"] == cid):
-            try:
-                n = RP.count(tid, r["id"], qq, w)
-            except Exception as ex:
-                n = f"error: {ex}"
-            rows.append((a(url(f"{T}/report/{r['id']}", w=w), r["title"]), e(r["desc"]),
-                         a(url(f"{T}/report/{r['id']}", w=w), f"{n:,}" if isinstance(n, int) else n),
-                         a(url(f"{T}/report/{r['id']}", w=w, format="csv"), "CSV")))
-        body += f'<h2 id="{cid}">{e(ctitle)}</h2>' + table(["Report", "What it shows", "Rows#", ""], rows)
+    find = (params.get("find") or "").strip()[:80]
+    cats = dict(RP.CATEGORIES)
+    cat = params.get("cat") if params.get("cat") in cats else RP.CATEGORIES[0][0]
+    per = collections.Counter(r["cat"] for r in RP.R)
+    strip = '<nav class="tabs cattabs">' + "".join(
+        f'<a class="{"on" if c == cat and not find else ""}" href="{e(url(f"{T}/reports", cat=c, w=w))}">'
+        f'{e(t)} <span class="muted">{per[c]}</span></a>' for c, t in RP.CATEGORIES) + "</nav>"
+    box = (f'<form class="rfind" method="get" action="{e(T)}/reports"><input type="hidden" name="w" value="{e(w)}">'
+           f'<input type="search" name="find" value="{e(find)}" placeholder="Find a report in every tab, e.g. forward, delete, admin">'
+           f'<button class="btn" type="submit">Find</button>'
+           + (f' {a(url(f"{T}/reports", cat=cat, w=w), "Clear")}' if find else "") + "</form>")
+    if find:
+        words = find.lower().split()
+        shown = [r for r in RP.R if all(x in (r["title"] + " " + r["desc"] + " " + cats[r["cat"]]).lower() for x in words)]
+        head = f"<h2>{len(shown)} report(s) matching “{e(find)}”</h2>"
+    else:
+        shown = [r for r in RP.R if r["cat"] == cat]
+        head = f"<h2>{e(cats[cat])}</h2>"
+    rows = []
+    for r in shown:
+        link = url(f"{T}/report/{r['id']}", w=w)
+        try:
+            n = RP.count(tid, r["id"], qq, w)
+        except Exception as ex:
+            n = f"error: {ex}"
+        row = [a(link, r["title"]), e(r["desc"])]
+        if find:
+            row.append(a(url(f"{T}/reports", cat=r["cat"], w=w), cats[r["cat"]]))
+        rows.append(tuple(row + [a(link, f"{n:,}" if isinstance(n, int) else n), a(url(link, format="csv"), "CSV")]))
+    cols = ["Report", "What it shows"] + (["Tab"] if find else []) + ["Rows#", ""]
+    keep = {"cat": cat, "find": find or None}
+    body = tabs(tid, "/reports") + f'<div>{wpills(f"{T}/reports", keep, w)}</div>' + box + strip + head + \
+        table(cols, rows, "No report matches. Try a shorter word.")
     return page("Reports", tcrumbs(tid, (None, "Reports")), body,
-                f"{len(RP.R)} reports. Time window applies to sign-in and audit reports; directory reports show the latest snapshot. "
-                "Audit data is kept from the day collection started.")
+                f"{len(RP.R)} reports in {len(RP.CATEGORIES)} tabs. Time window applies to sign-in, audit and mail flow reports; "
+                "directory reports show the latest snapshot. Audit data is kept from the day collection started.")
 
 
 def p_report(tid, rid, params):
@@ -590,7 +615,7 @@ def p_report(tid, rid, params):
     body = tabs(tid, "/reports") + top + pager(base, keep, pg, total) + \
         table(cols, [tuple(cell(c) for c in row) for row in rows], "Nothing in this report for the selected window.") + \
         pager(base, keep, pg, total)
-    return page(r["title"], tcrumbs(tid, (url(f"{T}/reports", w=w), "Reports"), (url(f"{T}/reports", w=w) + f"#{r['cat']}", cat),
+    return page(r["title"], tcrumbs(tid, (url(f"{T}/reports", w=w), "Reports"), (url(f"{T}/reports", cat=r["cat"], w=w), cat),
                                     (None, r["title"])), body, e(r["desc"]))
 
 
@@ -1115,8 +1140,169 @@ def user_link(tid, upn):
     """A mailbox or actor -> its user page when it is a directory user, else its sign-ins."""
     if not upn:
         return "—"
-    u = next((u for u in posture(tid)["users"] if (u.get("userPrincipalName") or "").lower() == upn.lower()), None)
+    k = upn.lower()
+    u = next((u for u in posture(tid)["users"] if k in {(u.get("userPrincipalName") or "").lower(), (u.get("mail") or "").lower()}
+              or f"smtp:{k}" in {x.lower() for x in u.get("proxyAddresses") or []}), None)
     return a(f"/t/{tid}/user/{u['id']}", upn) if u else a(url(f"/t/{tid}/signins", user=upn), upn)
+
+
+# ---------------------------------------------------------------- message finder and message history
+import time as _time
+import mailtrace as MT
+
+JOBS, JLOCK = {}, threading.Lock()
+
+
+def job(key, fn, fresh=False):
+    """Run fn() once in the background per key; pages poll with an auto-refresh until it is done."""
+    with JLOCK:
+        for k in [k for k, j in JOBS.items() if j["state"] == "done" and _time.time() - j["t"] > 900]:
+            del JOBS[k]
+        j = JOBS.get(key)
+        if j and fresh and j["state"] == "done":
+            j = None
+        if not j:
+            j = {"state": "running", "t": _time.time(), "started": _time.time(), "result": None, "error": None}
+            JOBS[key] = j
+
+            def run():
+                try:
+                    j["result"] = fn()
+                except Exception as ex:
+                    j["error"] = str(ex)
+                j["state"], j["t"] = "done", _time.time()
+            threading.Thread(target=run, daemon=True).start()
+        return j
+
+
+def waiting(title, crumbs, body, j, what):
+    secs = int(_time.time() - j["started"])
+    return page(title, crumbs, body + f'<div class="card"><b>{e(what)}…</b> {secs}s so far. The first lookup after a while '
+                f'signs in to Exchange and takes about 15 seconds; later ones are quicker. This page refreshes by itself.</div>',
+                refresh=2)
+
+
+DATE_RX = re.compile(r"\d{4}-\d{2}-\d{2}$")
+FIELDS = (("from", "From", "Sender address or part of it, e.g. bob@contoso.com, @contoso.com or contoso"),
+          ("to", "To", "Recipient address or part of it"),
+          ("subject", "Subject contains", "Part of the subject"),
+          ("text", "Message text contains", "Words in the body (needs the Mail.Read permission)"))
+
+
+def p_mail_search(tid, params):
+    T = f"/t/{tid}"
+    f = {k: (params.get(k) or "").strip()[:200] for k, _, _ in FIELDS}
+    today = utcnow().date()
+    f["start"] = params.get("start") if DATE_RX.match(params.get("start") or "") else (today - dt.timedelta(days=7)).isoformat()
+    f["end"] = params.get("end") if DATE_RX.match(params.get("end") or "") else today.isoformat()
+    ran = any(f[k] for k, _, _ in FIELDS) or params.get("go") == "1"
+    form = (f'<form class="set msearch" method="get" action="{e(T)}/mail-search"><input type="hidden" name="go" value="1">'
+            + "".join(f'<label>{e(lab)} <span class="hint">{e(h)}</span><input type="text" name="{k}" value="{e(f[k])}"></label>'
+                      for k, lab, h in FIELDS)
+            + f'<div class="dates"><label>From date<input type="date" name="start" value="{e(f["start"])}"></label>'
+              f'<label>To date<input type="date" name="end" value="{e(f["end"])}"></label></div>'
+            + '<p><button class="btn" type="submit">Find email</button> '
+              f'{a(f"{T}/mail-search", "Clear")}</p>'
+              '<p class="hint">Fill in any mix of fields. Searches every message that passed through Microsoft 365 in the '
+              'last 90 days (inbound, outbound and internal), whatever folder it ended up in, including Junk, Deleted '
+              'Items and quarantine. Pick a message to see its whole history.</p></form>')
+    crumbs = tcrumbs(tid, (None, "Find email"))
+    body = tabs(tid, "/mail-search") + form
+    if not ran:
+        n = q1("SELECT COUNT(DISTINCT message_id) FROM mail_trace WHERE tenant_id=?", tid) if \
+            q1("SELECT 1 FROM sqlite_master WHERE name='mail_trace'") else 0
+        return page("Find email", crumbs, body, f"{n or 0:,} messages from the last 90 days are copied here and searched instantly; "
+                    "anything newer is asked from Exchange live.")
+    key = ("search", tid, tuple(sorted(f.items())))
+    j = job(key, lambda: MT.search(tid, f), fresh=params.get("fresh") == "1")
+    if j["state"] == "running":
+        return waiting("Find email", crumbs, body, j, "Searching")
+    if j["error"]:
+        return page("Find email", crumbs, body + f'<div class="card msg bad">Search failed: {e(j["error"])}</div>')
+    res = j["result"]
+    msgs = {}
+    for r in res["rows"]:
+        m = msgs.setdefault(r["message_id"] or r["trace_id"], {"r": r, "to": [], "st": set()})
+        m["to"].append(r["recipient"])
+        m["st"].add(r["status"])
+        if (r["received"] or "") < (m["r"]["received"] or "~"):
+            m["r"] = r
+    order = sorted(msgs.values(), key=lambda m: m["r"]["received"] or "", reverse=True)
+    rows = []
+    for m in order[:500]:
+        r = m["r"]
+        link = url(f"{T}/message", mid=r["message_id"], d=(r["received"] or "")[:10]) if r["message_id"] else None
+        to = ", ".join(sorted(set(m["to"]))[:3]) + (f" +{len(set(m['to'])) - 3}" if len(set(m["to"])) > 3 else "")
+        rows.append(((a(link, (r["received"] or "")[:16].replace("T", " ")) if link else e(r["received"])),
+                     e(r["sender"]), e(to), a(link, r["subject"] or "(no subject)") if link else e(r["subject"]),
+                     e(", ".join(sorted(s for s in m["st"] if s))), a(link, "History ›") if link else ""))
+    notes = "".join(f'<div class="card msg">{e(n)}</div>' for n in res["notes"])
+    body += notes + f'<h2>{len(order):,} message(s)' + (" (showing the newest 500)" if len(order) > 500 else "") + \
+        f'</h2><p class="muted">{e(res["start"][:10])} to {e(res["end"][:10])} · ' + \
+        a(url(f"{T}/mail-search", **{k: v for k, v in f.items() if v}, go=1, fresh=1), "Search again") + "</p>" + \
+        table(["Received (UTC)", "From", "To", "Subject", "Delivery", ""], rows,
+              "No message matches. Check the dates, or use part of an address instead of the full name.")
+    return page("Find email", crumbs, body)
+
+
+KIND_ICON = {"sent": "✉", "transport": "→", "verdict": "🛡", "quarantine": "⛔", "opened": "👁", "moved": "↪", "deleted": "🗑",
+             "purged": "✖", "outside": "🌐", "created": "✎", "changed": "✎", "other": "•"}
+
+
+def p_message(tid, params):
+    T = f"/t/{tid}"
+    mid = (params.get("mid") or "").strip()
+    if not re.fullmatch(r"<?[^\s<>]{3,400}>?", mid):
+        return page("Message", tcrumbs(tid, (f"{T}/mail-search", "Find email"), (None, "Message")),
+                    '<div class="card msg bad">That is not a message ID. Find the message first.</div>')
+    d = params.get("d") if DATE_RX.match(params.get("d") or "") else None
+    crumbs = tcrumbs(tid, (f"{T}/mail-search", "Find email"), (None, "Message history"))
+    j = job(("msg", tid, mid), lambda: MT.history(tid, mid, d), fresh=params.get("fresh") == "1")
+    if j["state"] == "running":
+        return waiting("Message history", crumbs, tabs(tid, "/mail-search"), j, "Collecting everything about this message")
+    if j["error"]:
+        return page("Message history", crumbs, f'<div class="card msg bad">Lookup failed: {e(j["error"])}</div>')
+    h = j["result"]
+    who = lambda x: user_link(tid, x) if x and "@" in x else e(x)
+    body = tabs(tid, "/mail-search")
+    body += f'<div class="card"><h2>In short</h2><p>{e(MT.summary(h))}</p></div>'
+    if h["copies"]:
+        rows = []
+        for c in h["copies"]:
+            if c.get("error"):
+                rows.append((who(c["mailbox"]), e("Could not check: " + c["error"]), "—", "—"))
+            elif c.get("folder") is None:
+                rows.append((who(c["mailbox"]), "<b>Not in this mailbox any more</b> (not in any folder or Recoverable Items)", "—", "—"))
+            else:
+                rows.append((who(c["mailbox"]), e(c["folder"]), "Yes" if c.get("read") else "No" if c.get("read") is False else "—",
+                             a(c["link"], "Open in Outlook on the web") if c.get("link") else
+                             e("No direct link: the user brings it back with Recover deleted items, or an admin finds it with a Purview content search")))
+        body += f'<h2>Where it is now</h2><p class="muted">Checked {e(h["checked"][:16].replace("T", " "))} UTC. The Outlook link ' \
+                'opens for the mailbox owner, or anyone with access to that mailbox.</p>' + \
+                table(["Mailbox", "Folder", "Read", "Open"], rows)
+    steps = []
+    for s in h["steps"]:
+        link = s.get("link")
+        rec = a(link, s.get("link_text") or "Record") if link else ""
+        steps.append((e(MT.fmt_time(s["time"]).replace(" UTC", "")), f'<span class="ico">{KIND_ICON.get(s["kind"], "•")}</span>',
+                      who(s["who"]), e(s["text"]), rec))
+    body += "<h2>Step by step</h2>" + table(["When (UTC)", "", "Who", "What happened", ""], steps,
+                                            "No steps found for this message.")
+    if h["rows"]:
+        body += "<h2>Delivery per recipient</h2>" + table(
+            ["Recipient", "Status", "Time (UTC)", "From IP", "To IP", "Size#"],
+            [(who(r["recipient"]), e(r["status"]), e((r["received"] or "")[:19].replace("T", " ")), e(r["from_ip"]),
+              e(r["to_ip"]), f'{(r["size"] or 0) // 1024:,} KB') for r in h["rows"]])
+    for n in h["notes"]:
+        body += f'<div class="card msg">{e(n)}</div>'
+    body += (f'<details class="card"><summary><b>Look it up yourself in Microsoft\'s portals</b></summary><p>Message ID: '
+             f'<code>{e(mid)}</code></p><ul><li>{a("https://admin.exchange.microsoft.com/#/messagetrace", "Exchange admin center: message trace")}'
+             f' (paste the message ID)</li><li>{a("https://security.microsoft.com/threatexplorerv3", "Microsoft Defender: Explorer")}'
+             f'</li><li>{a("https://purview.microsoft.com/audit/auditsearch", "Microsoft Purview: audit search")} (180 days of who did what)</li>'
+             f'<li>{a("https://security.microsoft.com/quarantine", "Microsoft Defender: quarantine")}</li></ul></details>')
+    body += f'<p>{a(url(f"{T}/message", mid=mid, d=d, fresh=1), "Check again now")}</p>'
+    return page(h["subject"] or "(no subject)", crumbs, body,
+                f'From {e(h["sender"] or "?")} · times are UTC · every step links to its source record')
 
 
 def p_mail_threats(tid, params):
@@ -1312,6 +1498,25 @@ def exo_settings():
         else:
             state = '<span class="sev Info">Not set up</span>'
         out.append(f'<div class="card"><b>{e(t["name"] or tid)}</b><br>{state}</div>')
+    out.append('<h2>Find email: mailbox permission</h2><p class="muted">Message trace, quarantine and the audit history '
+               'work with the access above. Two optional Microsoft Graph permissions on the read-only app add more:</p>')
+    for t in q("SELECT tenant_id, name FROM tenants ORDER BY name"):
+        try:
+            perms = MT.mail_perms(t["tenant_id"])
+        except Exception:
+            perms = set()
+        loc = '<span class="sev okb">On</span>' if MT.can_locate(perms) else '<span class="sev Info">Off</span>'
+        txt = '<span class="sev okb">On</span>' if MT.can_search_text(perms) else '<span class="sev Info">Off</span>'
+        out.append(f'<div class="card"><b>{e(t["name"] or t["tenant_id"])}</b><br>{loc} Where each message is now, with a link '
+                   f'to open it (Mail.ReadBasic.All: folders, subjects and addresses, never the message text)<br>{txt} Search '
+                   f'inside message text (Mail.Read: lets the app read every message in every mailbox)</div>')
+    out.append('''<details class="card"><summary><b>Turning them on</b></summary><ol>
+<li>Entra admin center &gt; App registrations &gt; the m365tool read-only app &gt; API permissions &gt; Add a permission &gt;
+Microsoft Graph &gt; <b>Application permissions</b>.</li>
+<li>Add <code>Mail.ReadBasic.All</code> for "where is it now". Add <code>Mail.Read</code> only if you also want to search inside
+message text; it covers the first one too. Then <b>Grant admin consent</b>.</li>
+<li>Both are read-only. Mail.Read is the more sensitive one: anyone who controls this VM could read any mailbox. Exchange
+"RBAC for Applications" can later limit either one to chosen mailboxes.</li></ol></details>''')
     out.append('''<details class="card"><summary><b>Setting up the Exchange rule inventory (once per tenant)</b></summary><ol>
 <li>Entra admin center &gt; App registrations &gt; the m365tool read-only app &gt; API permissions &gt; Add a permission &gt;
 <b>APIs my organization uses</b> &gt; <b>Office 365 Exchange Online</b> &gt; Application permissions &gt;
@@ -1413,6 +1618,8 @@ ROUTES = [
     (rf"/t/{TID}/finding/([a-z_]{{1,40}})", lambda m, p: p_finding(m[1], m[2])),
     (rf"/t/{TID}/finding/([a-z_]{{1,40}})/ai-(sent|preview)", lambda m, p: p_ai_text(m[1], m[2], m[3])),
     (rf"/t/{TID}/reports", lambda m, p: p_reports(m[1], p)),
+    (rf"/t/{TID}/mail-search", lambda m, p: p_mail_search(m[1], p)),
+    (rf"/t/{TID}/message", lambda m, p: p_message(m[1], p)),
     (rf"/t/{TID}/report/([a-z0-9_]{{1,40}})", lambda m, p: p_report(m[1], m[2], p)),
     (rf"/t/{TID}/users", lambda m, p: p_users(m[1], p)),
     (rf"/t/{TID}/user/([0-9a-f-]{{36}})", lambda m, p: p_user(m[1], m[2])),

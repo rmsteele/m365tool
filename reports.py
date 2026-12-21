@@ -47,9 +47,9 @@ def ops_sql(ops):
 CATEGORIES = [
     ("users", "Users"), ("mfa", "MFA and authentication methods"), ("admins", "Admins and roles"),
     ("licenses", "Licenses and subscriptions"), ("groups", "Groups"), ("signins", "Sign-ins"),
-    ("ca", "Conditional Access"), ("entra_audit", "Entra ID changes"), ("exchange", "Exchange Online"),
+    ("ca", "Conditional Access"), ("entra_audit", "Entra ID changes"), ("exchange", "Exchange Online"), ("mailflow", "Mail flow"), ("threats", "Email threats"),
     ("mail_audit", "Mailbox activity"), ("sharepoint", "SharePoint and OneDrive"), ("sharing", "Sharing and external access"),
-    ("teams", "Teams"), ("compliance", "Security and compliance"), ("score", "Secure Score"), ("tenant", "Tenant"),
+    ("teams", "Teams"), ("compliance", "Security and compliance"), ("audit", "Admin actions and audit"), ("score", "Secure Score"), ("tenant", "Tenant"),
 ]
 
 R = []
@@ -386,6 +386,71 @@ rep("domains_list", "tenant", "Verified domains", "Domains in the tenant and the
 rep("tenant_info", "tenant", "Tenant details", "Organization profile as recorded by Microsoft.", "custom", fn="tenant_info")
 rep("audit_volume", "tenant", "Audit records by workload and operation", "What the audit log is recording, and how much.", "custom", fn="audit_volume")
 
+# ---- mail flow (message trace copy, mailtrace.py)
+for _id, _title, _desc in (
+        ("mf_all", "All messages", "Every message to every recipient, from message trace."),
+        ("mf_out", "Sent outside the organization", "Mail from your people to outside addresses."),
+        ("mf_in", "Received from outside", "Mail from outside senders to your people."),
+        ("mf_internal", "Internal mail", "Mail between your own addresses."),
+        ("mf_failed", "Failed deliveries", "Messages Microsoft 365 could not deliver."),
+        ("mf_quarantined", "Quarantined", "Messages held in quarantine instead of being delivered."),
+        ("mf_spam", "Delivered to Junk", "Messages filtered as spam."),
+        ("mf_personal", "Sent to personal email accounts", "Mail from your people to Gmail, Outlook.com, Yahoo, iCloud and similar: "
+         "a common way data leaves a company."),
+        ("mf_large", "Large messages (over 10 MB)", "Big messages, often attachments."),
+        ("mf_by_sender", "Mail volume by sender", "How much each address sent."),
+        ("mf_by_recipient", "Mail volume by recipient", "How much each address received."),
+        ("mf_by_domain", "Outside domains you exchange mail with", "Every outside domain, with mail in and out.")):
+    rep(_id, "mailflow", _title, _desc, "custom", fn="mailflow", which=_id[3:])
+
+# ---- email threats (Microsoft Defender detections, TIMailData audit records)
+for _id, _title, _desc in (
+        ("th_all", "All Defender email detections", "Every message Microsoft Defender judged as spam, phish or malware."),
+        ("th_inbox", "Threats that reached the inbox", "Phish or malware that is, or was, in someone's Inbox. Check these first."),
+        ("th_phish", "Phishing detections", "Messages judged as phishing, including spoofing and impersonation."),
+        ("th_malware", "Malware detections", "Messages with malicious attachments or links."),
+        ("th_authfail", "Failed sender checks (DMARC)", "Messages whose sender failed DMARC: often spoofed."),
+        ("th_by_sender", "Threats by sender domain", "Which outside domains send you the most threats.")):
+    rep(_id, "threats", _title, _desc, "custom", fn="threats", which=_id[3:])
+
+# ---- admin actions and audit
+ev("ex_admin_all", "audit", "Every Exchange admin command", "Each Exchange setting change and who made it.", where="(record_type=1)")
+rep("admin_by_person", "audit", "Admin actions by person", "Exchange and Entra ID changes grouped by who made them.", "custom",
+    fn="admin_by_person")
+ev("audit_tamper", "audit", "Audit settings changed", "Someone changed or switched off auditing. Attackers do this to hide.",
+   ["Set-AdminAuditLogConfig", "Set-MailboxAuditBypassAssociation"],
+   where="((operation='Set-Mailbox' AND (raw LIKE '%AuditEnabled%' OR raw LIKE '%AuditOwner%' OR raw LIKE '%AuditDelegate%' "
+         "OR raw LIKE '%AuditAdmin%' OR raw LIKE '%AuditBypass%')) OR (operation='Set-OrganizationConfig' AND raw LIKE '%AuditDisabled%') "
+         "OR operation IN ('Set-AdminAuditLogConfig','Set-MailboxAuditBypassAssociation'))")
+ev("exo_rbac", "audit", "Exchange admin roles and permissions changed", "Exchange role groups, roles, scopes and app permissions.",
+   ["New-ManagementRoleAssignment", "Remove-ManagementRoleAssignment", "Set-ManagementRoleAssignment", "New-ManagementRole",
+    "Remove-ManagementRole", "Add-ManagementRoleEntry", "Remove-ManagementRoleEntry", "Set-ManagementRoleEntry", "Add-RoleGroupMember",
+    "Remove-RoleGroupMember", "Update-RoleGroupMember", "New-RoleGroup", "Remove-RoleGroup", "New-ManagementScope",
+    "Set-ManagementScope", "New-ServicePrincipal", "Remove-ServicePrincipal", "New-ApplicationAccessPolicy",
+    "Remove-ApplicationAccessPolicy"])
+ev("exo_org_settings", "audit", "Exchange organization settings changed", "Organization-wide Exchange settings.",
+   ["Set-OrganizationConfig", "Set-TransportConfig", "Set-OwaMailboxPolicy", "Set-CASMailboxPlan", "Set-MailboxPlan",
+    "Set-SharingPolicy", "Set-RemoteDomain", "Set-HostedOutboundSpamFilterPolicy", "Set-AuthenticationPolicy",
+    "New-AuthenticationPolicy"])
+ev("mfa_changes", "audit", "Security info (MFA) changes", "Someone added, changed or removed sign-in methods: phone, app, key.",
+   where="(operation LIKE '%security info%' OR operation LIKE '%StrongAuthentication%' OR (operation='Update user.' AND raw LIKE '%StrongAuthentication%'))")
+
+# ---- sign-in security analytics
+rep("si_travel", "signins", "Impossible travel", "One account signing in successfully from two countries too far apart for the time between.",
+    "custom", fn="si_travel")
+rep("si_spray", "signins", "Password spray", "One IP address trying passwords on 5 or more accounts.", "custom", fn="si_spray")
+rep("si_brute", "signins", "Many failures, then success", "10 or more failed sign-ins followed by a success within 24 hours.",
+    "custom", fn="si_brute")
+rep("si_new_ip", "signins", "Sign-ins from a new IP address", "First successful sign-in of an account from an IP address it never used before.",
+    "custom", fn="si_new_ip")
+
+# ---- mailbox activity
+rep("mbx_clients", "mail_audit", "Mailbox access by program", "Which programs open each mailbox: Outlook, phones, web, apps.",
+    "custom", fn="mbx_clients")
+rep("mbx_ips", "mail_audit", "Mailbox access by IP address", "Where mailboxes are opened from.", "custom", fn="mbx_ips")
+rep("mbx_bulk_delete", "mail_audit", "Bulk deletions", "25 or more items deleted from one mailbox within an hour.", "custom",
+    fn="mbx_bulk_delete")
+
 BY_ID = {r["id"]: r for r in R}
 
 
@@ -406,6 +471,10 @@ def count(tid, rid, q, window=DEFAULT_WINDOW):
     r = BY_ID[rid]
     if r["kind"] == "events":
         return q(f"SELECT COUNT(*) n FROM events WHERE tenant_id=? AND creation_time>=? AND ({r['where']})", tid, since(window))[0]["n"]
+    if r.get("fn") == "mailflow" and r["which"] not in ("by_sender", "by_recipient", "by_domain") and \
+            q("SELECT 1 FROM sqlite_master WHERE name='mail_trace'"):
+        w, args, _ = mf_where(tid, r["which"], window, q)
+        return q(f"SELECT COUNT(*) n FROM mail_trace WHERE {w}", *args)[0]["n"]
     return run(tid, rid, q, window, limit=1)[2]
 
 
@@ -763,9 +832,274 @@ def c_audit_volume(tid, r, q, window):
                     "WHERE tenant_id=? AND creation_time>=? GROUP BY 1,2 ORDER BY 3 DESC", tid, since(window))]
 
 
+PERSONAL = ("gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "yahoo.com", "ymail.com",
+            "icloud.com", "me.com", "mac.com", "aol.com", "proton.me", "protonmail.com", "gmx.com", "gmx.net", "mail.com",
+            "zoho.com", "yandex.com", "att.net", "comcast.net", "sbcglobal.net", "verizon.net", "cox.net", "charter.net")
+
+
+def _orgdomains(tid, q):
+    row = q("SELECT data FROM snapshots WHERE tenant_id=? AND kind='organization'", tid)
+    org = json.loads(row[0]["data"]) if row else {}
+    org = org[0] if isinstance(org, list) and org else (org if isinstance(org, dict) else {})
+    return sorted({d["name"].lower() for d in org.get("verifiedDomains") or []})
+
+
+DOM = lambda col: f"lower(substr({col}, instr({col}, '@') + 1))"
+
+
+def mf_where(tid, which, window, q):
+    doms = _orgdomains(tid, q) or ["-"]
+    ph = ",".join("?" * len(doms))
+    cond, args = ["tenant_id=?", "received>=?"], [tid, since(window)]
+    sin, rin = f"{DOM('sender')} IN ({ph})", f"{DOM('recipient')} IN ({ph})"
+    if which == "out":
+        cond += [sin, f"NOT {rin}"]; args += doms + doms
+    elif which in ("in",):
+        cond += [f"NOT {sin}", rin]; args += doms + doms
+    elif which == "internal":
+        cond += [sin, rin]; args += doms + doms
+    elif which == "failed":
+        cond.append("status='Failed'")
+    elif which == "quarantined":
+        cond.append("status='Quarantined'")
+    elif which == "spam":
+        cond.append("status='FilteredAsSpam'")
+    elif which == "personal":
+        cond += [sin, f"{DOM('recipient')} IN ({','.join('?' * len(PERSONAL))})"]; args += doms + list(PERSONAL)
+    elif which == "large":
+        cond.append("size>10485760")
+    cond.append("status<>'Resolved'") if which in ("all", "out", "in", "internal", "personal", "large", "by_sender",
+                                                     "by_recipient", "by_domain") else None
+    return " AND ".join(cond), args, doms
+
+
+def c_mailflow(tid, r, q, window):
+    if not q("SELECT 1 FROM sqlite_master WHERE name='mail_trace'"):
+        return ["Mail flow"], [[("Not collected yet: it starts with the Exchange inventory (Settings).", "/settings")]]
+    which, T = r["which"], f"/t/{tid}"
+    w, args, doms = mf_where(tid, which, window, q)
+    find = lambda **kw: url(f"{T}/mail-search", go=1, start=since(window)[:10] if window != "all" else None, **kw)
+    if which in ("by_sender", "by_recipient"):
+        col = "sender" if which == "by_sender" else "recipient"
+        rows = q(f"SELECT {col} k, COUNT(DISTINCT message_id) n, COUNT(*) rc, SUM(size) sz, MAX(received) last FROM mail_trace "
+                 f"WHERE {w} GROUP BY 1 ORDER BY 2 DESC", *args)
+        key = "from" if col == "sender" else "to"
+        return [("Sender" if col == "sender" else "Recipient"), "Messages", "Deliveries", "Total size (MB)", "Last"], \
+            [[(x["k"], find(**{key: x["k"]})), (x["n"], find(**{key: x["k"]})), x["rc"], round((x["sz"] or 0) / 1048576, 1),
+              (x["last"] or "")[:16].replace("T", " ")] for x in rows]
+    if which == "by_domain":
+        ph = ",".join("?" * len(doms))
+        rows = q(f"SELECT CASE WHEN {DOM('sender')} IN ({ph}) THEN {DOM('recipient')} ELSE {DOM('sender')} END d, "
+                 f"SUM({DOM('sender')} IN ({ph})) sent, SUM({DOM('sender')} NOT IN ({ph})) recv, MAX(received) last FROM mail_trace "
+                 f"WHERE {w} AND NOT ({DOM('sender')} IN ({ph}) AND {DOM('recipient')} IN ({ph})) GROUP BY 1 ORDER BY sent+recv DESC",
+                 *(doms * 3), *args, *(doms * 2))
+        return ["Outside domain", "Sent to it", "Received from it", "Last"], \
+            [[(x["d"], find(**{"to": "@" + x["d"]})), (x["sent"], find(to="@" + x["d"])), (x["recv"], find(**{"from": "@" + x["d"]})),
+              (x["last"] or "")[:16].replace("T", " ")] for x in rows]
+    rows = q(f"SELECT * FROM mail_trace WHERE {w} ORDER BY received DESC", *args)
+    out = []
+    for x in rows:
+        link = url(f"{T}/message", mid=x["message_id"], d=(x["received"] or "")[:10])
+        out.append([((x["received"] or "")[:16].replace("T", " "), link), (x["sender"], find(**{"from": x["sender"]})),
+                    (x["recipient"], find(to=x["recipient"])), (x["subject"] or "(no subject)", link), x["status"],
+                    round((x["size"] or 0) / 1024)])
+    return ["Received (UTC)", "From", "To", "Subject", "Status", "Size (KB)"], out
+
+
+def _ti(q, tid, window):
+    out = []
+    for x in q("SELECT id, creation_time, raw FROM events WHERE tenant_id=? AND creation_time>=? AND operation='TIMailData' "
+               "ORDER BY creation_time DESC", tid, since(window)):
+        d = json.loads(x["raw"])
+        d["_id"] = x["id"]
+        out.append(d)
+    return out
+
+
+def _plist(v):
+    import ast
+    if isinstance(v, list):
+        return v
+    try:
+        x = ast.literal_eval(v) if v else []
+        return x if isinstance(x, list) else [x]
+    except Exception:
+        return [v]
+
+
+def c_threats(tid, r, q, window):
+    which, T = r["which"], f"/t/{tid}"
+    recs = _ti(q, tid, window)
+    auth = lambda d: {a_.get("Name"): a_.get("Value") for a_ in _plist(d.get("AuthDetails")) if isinstance(a_, dict)}
+    if which == "phish":
+        recs = [d for d in recs if "phish" in (d.get("Verdict") or "").lower()]
+    elif which == "malware":
+        recs = [d for d in recs if "malware" in (d.get("Verdict") or "").lower()]
+    elif which == "inbox":
+        recs = [d for d in recs if (d.get("Verdict") or "").lower() in ("phish", "malware", "highconfphish") and
+                "inbox" in ((d.get("LatestDeliveryLocation") or "") + (d.get("OriginalDeliveryLocation") or "")).lower()]
+    elif which == "authfail":
+        recs = [d for d in recs if (auth(d).get("DMARC") or "").lower() in ("fail", "none")]
+    if which == "by_sender":
+        agg = collections.defaultdict(lambda: [0, 0, ""])
+        for d in recs:
+            dom = (d.get("P2Sender") or d.get("P1Sender") or "?").split("@")[-1].lower()
+            agg[dom][0] += 1
+            agg[dom][1] += "phish" in (d.get("Verdict") or "").lower() or "malware" in (d.get("Verdict") or "").lower()
+            agg[dom][2] = max(agg[dom][2], d.get("CreationTime") or "")
+        return ["Sender domain", "Detections", "Phish or malware", "Last"], \
+            [[(k, url(f"{T}/mail-search", go=1, **{"from": "@" + k})), v[0], v[1], v[2][:16].replace("T", " ")]
+             for k, v in sorted(agg.items(), key=lambda kv: -kv[1][0])]
+    out = []
+    for d in recs:
+        mid = d.get("InternetMessageId") or ""
+        link = url(f"{T}/message", mid=mid, d=(d.get("MessageTime") or "")[:10]) if mid else f"{T}/event/{d['_id']}"
+        au = auth(d)
+        out.append([((d.get("MessageTime") or d.get("CreationTime") or "")[:16].replace("T", " "), link),
+                    ", ".join(_plist(d.get("Recipients")))[:120], d.get("P2Sender") or d.get("P1Sender") or "",
+                    (d.get("Subject") or "(no subject)", link), d.get("Verdict") or "",
+                    "; ".join(str(t) for t in _plist(d.get("ThreatsAndDetectionTech")))[:120],
+                    d.get("DeliveryAction") or "", d.get("LatestDeliveryLocation") or "",
+                    "; ".join(str(o.get("Details") or "") for o in _plist(d.get("SystemOverrides")) if isinstance(o, dict)),
+                    " ".join(f"{k} {au[k]}" for k in ("SPF", "DKIM", "DMARC") if au.get(k)),
+                    ("Defender", d["EventDeepLink"]) if d.get("EventDeepLink") else ""])
+    return ["Time (UTC)", "Recipients", "Sender", "Subject", "Verdict", "Why", "Action", "Now in", "Delivered anyway because",
+            "Sender checks", ""], out
+
+
+def c_admin_by_person(tid, r, q, window):
+    T = f"/t/{tid}"
+    rows = q("SELECT user_id u, workload w, COUNT(*) n, COUNT(DISTINCT operation) ops, MIN(creation_time) first, MAX(creation_time) last "
+             "FROM events WHERE tenant_id=? AND creation_time>=? AND (record_type=1 OR (workload='AzureActiveDirectory' AND "
+             "operation NOT IN ('UserLoggedIn','UserLoginFailed'))) GROUP BY 1,2 ORDER BY 3 DESC", tid, since(window))
+    return ["Who", "Where", "Changes", "Different actions", "First", "Last"], \
+        [[(x["u"], url(f"{T}/events", user=x["u"], workload=x["w"])), x["w"], (x["n"], url(f"{T}/events", user=x["u"], workload=x["w"])),
+          x["ops"], (x["first"] or "")[:16].replace("T", " "), (x["last"] or "")[:16].replace("T", " ")] for x in rows]
+
+
+def _dist_km(a_, b):
+    import math
+    (la1, lo1), (la2, lo2) = a_, b
+    p = math.pi / 180
+    h = 0.5 - math.cos((la2 - la1) * p) / 2 + math.cos(la1 * p) * math.cos(la2 * p) * (1 - math.cos((lo2 - lo1) * p)) / 2
+    return 12742 * math.asin(math.sqrt(h))
+
+
+def c_si_travel(tid, r, q, window):
+    T = f"/t/{tid}"
+    rows = q("SELECT id, upn, created, country, city, ip, raw FROM signins WHERE tenant_id=? AND created>=? AND error_code=0 "
+             "AND country<>'' ORDER BY upn, created", tid, since(window))
+    out, prev = [], None
+    for x in rows:
+        try:
+            geo = (json.loads(x["raw"]).get("location") or {}).get("geoCoordinates") or {}
+            pt = (geo["latitude"], geo["longitude"]) if geo.get("latitude") is not None else None
+        except Exception:
+            pt = None
+        cur = dict(x, pt=pt)
+        if prev and prev["upn"] == x["upn"] and prev["country"] != x["country"]:
+            hours = max((parse(x["created"]) - parse(prev["created"])).total_seconds() / 3600, 0.01)
+            km = _dist_km(prev["pt"], pt) if prev["pt"] and pt else None
+            if (km is not None and km / hours > 900) or (km is None and hours < 2):
+                out.append([(x["upn"], url(f"{T}/signins", user=x["upn"])),
+                            (f'{prev["city"] or ""} {prev["country"]} ({prev["ip"]})'.strip(), f"{T}/signin/{prev['id']}"),
+                            prev["created"][:16].replace("T", " "),
+                            (f'{x["city"] or ""} {x["country"]} ({x["ip"]})'.strip(), f"{T}/signin/{x['id']}"),
+                            x["created"][:16].replace("T", " "), round(hours * 60), round(km) if km is not None else "?"])
+        prev = cur
+    out.reverse()
+    return ["Account", "From", "At", "Then", "At", "Minutes apart", "Distance (km)"], out
+
+
+def c_si_spray(tid, r, q, window):
+    T = f"/t/{tid}"
+    rows = q("SELECT ip, COUNT(DISTINCT CASE WHEN error_code<>0 THEN upn END) accts, SUM(error_code<>0) fails, SUM(error_code=0) ok, "
+             "MAX(country) country, MIN(created) first, MAX(created) last FROM signins WHERE tenant_id=? AND created>=? AND ip<>'' "
+             "GROUP BY ip HAVING accts>=5 ORDER BY accts DESC", tid, since(window))
+    return ["IP address", "Accounts tried", "Failures", "Successes from this IP", "Country", "First", "Last"], \
+        [[(x["ip"], url(f"{T}/signins", ip=x["ip"])), x["accts"], (x["fails"], url(f"{T}/signins", ip=x["ip"], status="fail")),
+          (x["ok"], url(f"{T}/signins", ip=x["ip"], status="ok")), x["country"], (x["first"] or "")[:16].replace("T", " "),
+          (x["last"] or "")[:16].replace("T", " ")] for x in rows]
+
+
+def c_si_brute(tid, r, q, window):
+    T = f"/t/{tid}"
+    out = []
+    for u in q("SELECT upn FROM signins WHERE tenant_id=? AND created>=? AND error_code<>0 GROUP BY upn HAVING COUNT(*)>=10",
+               tid, since(window)):
+        evs = q("SELECT id, created, error_code, ip, country FROM signins WHERE tenant_id=? AND upn=? AND created>=? ORDER BY created",
+                tid, u["upn"], since(window))
+        fails = []
+        for x in evs:
+            if x["error_code"]:
+                fails.append(x)
+                continue
+            recent = [f for f in fails if (parse(x["created"]) - parse(f["created"])).total_seconds() <= 86400]
+            if len(recent) >= 10:
+                out.append([(u["upn"], url(f"{T}/signins", user=u["upn"])), len(recent), recent[0]["created"][:16].replace("T", " "),
+                            (x["created"][:16].replace("T", " "), f"{T}/signin/{x['id']}"), (x["ip"], url(f"{T}/signins", ip=x["ip"])),
+                            x["country"], len({f["ip"] for f in recent})])
+            fails = []
+    out.sort(key=lambda r_: r_[3][0], reverse=True)
+    return ["Account", "Failures before", "First failure", "Then succeeded at", "From IP", "Country", "Failing IPs"], out
+
+
+def c_si_new_ip(tid, r, q, window):
+    T = f"/t/{tid}"
+    s = since(window)
+    rows = q("SELECT upn, ip, MIN(created) first, COUNT(*) n, MAX(country) country, MAX(city) city FROM signins WHERE tenant_id=? "
+             "AND error_code=0 AND ip<>'' GROUP BY upn, ip HAVING first>=? ORDER BY first DESC", tid, s)
+    known = {x["upn"]: x["f"] for x in q("SELECT upn, MIN(created) f FROM signins WHERE tenant_id=? AND error_code=0 GROUP BY upn", tid)}
+    return ["Account", "New IP address", "Place", "First sign-in from it", "Sign-ins since"], \
+        [[(x["upn"], url(f"{T}/signins", user=x["upn"])), (x["ip"], url(f"{T}/signins", ip=x["ip"])),
+          f'{x["city"] or ""} {x["country"] or ""}'.strip(), x["first"][:16].replace("T", " "), x["n"]]
+         for x in rows if known.get(x["upn"], "") < x["first"]]
+
+
+def c_mbx_clients(tid, r, q, window):
+    import mailtrace
+    T = f"/t/{tid}"
+    rows = q("SELECT user_id u, json_extract(raw, '$.ClientInfoString') ci, COUNT(*) n, COUNT(DISTINCT client_ip) ips, MAX(creation_time) last "
+             "FROM events WHERE tenant_id=? AND creation_time>=? AND operation='MailItemsAccessed' GROUP BY 1,2", tid, since(window))
+    agg = collections.defaultdict(lambda: [0, 0, ""])
+    for x in rows:
+        k = (x["u"], mailtrace.client_name(x["ci"]))
+        agg[k][0] += x["n"]
+        agg[k][1] = max(agg[k][1], x["ips"])
+        agg[k][2] = max(agg[k][2], x["last"] or "")
+    return ["Who", "Program", "Access records", "IP addresses", "Last"], \
+        [[(u, url(f"{T}/events", user=u, op="MailItemsAccessed")), c, v[0], v[1], v[2][:16].replace("T", " ")]
+         for (u, c), v in sorted(agg.items(), key=lambda kv: -kv[1][0])]
+
+
+def c_mbx_ips(tid, r, q, window):
+    T = f"/t/{tid}"
+    rows = q("SELECT client_ip ip, COUNT(*) n, COUNT(DISTINCT user_id) users, GROUP_CONCAT(DISTINCT user_id) who, MIN(creation_time) first, "
+             "MAX(creation_time) last FROM events WHERE tenant_id=? AND creation_time>=? AND operation='MailItemsAccessed' "
+             "GROUP BY 1 ORDER BY 2 DESC", tid, since(window))
+    return ["IP address", "Access records", "Accounts", "Who", "First", "Last"], \
+        [[(x["ip"] or "(none)", url(f"{T}/events", ip=x["ip"], op="MailItemsAccessed") if x["ip"] else None), x["n"], x["users"],
+          (x["who"] or "")[:160], (x["first"] or "")[:16].replace("T", " "), (x["last"] or "")[:16].replace("T", " ")] for x in rows]
+
+
+def c_mbx_bulk_delete(tid, r, q, window):
+    T = f"/t/{tid}"
+    agg = collections.defaultdict(lambda: [0, set()])
+    for x in q("SELECT user_id u, creation_time t, operation op, raw FROM events WHERE tenant_id=? AND creation_time>=? AND "
+               "operation IN ('SoftDelete','HardDelete','MoveToDeletedItems')", tid, since(window)):
+        n = len(json.loads(x["raw"]).get("AffectedItems") or []) or 1
+        k = (x["u"], x["t"][:13])
+        agg[k][0] += n
+        agg[k][1].add(x["op"])
+    return ["Who", "Hour (UTC)", "Items deleted", "How"], \
+        [[(u, url(f"{T}/events", user=u, day=h[:10])), h.replace("T", " ") + ":00", v[0], ", ".join(sorted(v[1]))]
+         for (u, h), v in sorted(agg.items(), key=lambda kv: kv[0][1], reverse=True) if v[0] >= 25]
+
+
 CUSTOM = {k[2:]: v for k, v in globals().items() if k.startswith("c_")}
 TIMED = {"events", "signins"}
-TIMED_CUSTOM = {"group_signins", "signins_device", "new_country", "audit_volume"}
+TIMED_CUSTOM = {"group_signins", "signins_device", "new_country", "audit_volume", "mailflow", "threats", "admin_by_person",
+                "si_travel", "si_spray", "si_brute", "si_new_ip", "mbx_clients", "mbx_ips", "mbx_bulk_delete"}
 
 
 def is_timed(r):

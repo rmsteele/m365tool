@@ -12,9 +12,9 @@ Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=yes
+ProtectHome=read-only
 PrivateTmp=yes
-ReadWritePaths=/srv/m365tool/state /srv/m365tool/config
+ReadWritePaths=/srv/m365tool/state /srv/m365tool/config /home/deploy/.cache /home/deploy/.local/share/powershell
 
 [Install]
 WantedBy=multi-user.target

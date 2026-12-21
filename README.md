@@ -89,6 +89,35 @@ Email methods, chosen on the page:
 High and Critical alerts, and test emails, are marked High importance (Graph `importance: high`, or the Importance and
 X-Priority headers over SMTP).
 
+## Find email and message history (`mailtrace.py`, `exo_worker.ps1`)
+
+Dashboard tab **Find email** (`/t/<tenant>/mail-search`): any mix of From, To, Subject contains, Message text contains
+and a date range. It searches every message that passed through Microsoft 365 in the last 90 days (Microsoft's message
+trace limit), whatever folder it ended in. The hourly Exchange job copies message trace into `mail_trace`
+(`mailtrace.collect`; the first run backfills 90 days, about a minute for 117k rows), and each search also asks Exchange
+live. Picking a message opens `/t/<tenant>/message?mid=<Internet message ID>`: a plain-language, timed, step-by-step
+history built from message trace details (receipt, spam and malware checks, mail flow rules, outside filtering services,
+delivery folder, failures), quarantine, Defender verdicts (`TIMailData`, with SPF/DKIM/DMARC and a Threat Explorer
+link) and the stored audit log (sent, opened with which program and IP, moved, deleted, purged), each linked to its record.
+
+Exchange lookups go through one long-running `pwsh` helper per tenant (signs in once, Get- cmdlets only, stops after 20
+idle minutes). The dashboard unit therefore has read-only access to /home and write access to the PowerShell cache.
+Message trace and quarantine need only the View-Only Recipients role the setup script already assigns.
+
+Optional Graph application permissions on the read-only app (Settings shows which are on):
+- `Mail.ReadBasic.All`: where each copy is now (folder path incl. Recoverable Items, read state, Outlook on the web link).
+  Never the message text.
+- `Mail.Read`: also searches message text. Sensitive: it can read every mailbox.
+Outlook client-only actions and Outlook cached-mode syncs are not itemised by Microsoft's audit, and the audit copy
+starts the day collection began (Purview keeps 180 days).
+
+## Reports
+
+The reports page has one tab per category and a finder across all tabs. Mail flow (12 reports from `mail_trace`),
+Email threats (6, from Defender records), Admin actions and audit (6), and sign-in and mailbox security analytics
+(impossible travel, password spray, failures then success, new IP per account, mailbox access by program and IP, bulk
+deletions) were added on Dec 21.
+
 ## Exchange rule inventory (`exo.py`, `exo_inventory.ps1`)
 
 Hourly (`m365tool-exo.timer`), read-only, app-only with the tenant's existing m365tool certificate. Needs PowerShell 7
