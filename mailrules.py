@@ -358,6 +358,11 @@ def scan(conn, tid, full=False):
     return stats
 
 
+# Hidden rules Exchange itself keeps in mailboxes (Outlook's junk mail settings). Exempt only while they have no
+# forward, move, delete or similar action, so an attacker's rule cannot hide behind the name.
+SYSTEM_HIDDEN = {"junk e-mail rule"}
+
+
 def inventory(conn, tid, data):
     """Current-state check from the Exchange inventory (exo.py): flags suspicious rules and forwards that exist now,
     including ones made before m365tool started collecting, and resolves open threats that no longer exist."""
@@ -376,7 +381,7 @@ def inventory(conn, tid, data):
         pr = {k.lower(): v for k, v in r.items()}
         st = inbox_rule_state({}, pr)
         sev, reasons, actions, targets, ext = judge_rule(name, st, domains)
-        if r.get("hidden"):
+        if r.get("hidden") and not (name.lower() in SYSTEM_HIDDEN and not actions):
             reasons.insert(0, "the rule is hidden: it does not show in Outlook or Outlook on the web")
             sev = sev or "High"
         if sev:
