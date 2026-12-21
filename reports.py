@@ -668,16 +668,16 @@ def _list(v):
     return ", ".join(v) if isinstance(v, list) else (v or "")
 
 
-def c_mail_rules(tid, r, search, window):
+def c_mail_rules(tid, r, q, window):
     """Current mail rules from the Exchange inventory snapshot."""
-    row = F.q("SELECT ok, data FROM snapshots WHERE tenant_id=? AND kind='exo'", tid)
+    row = q("SELECT ok, data FROM snapshots WHERE tenant_id=? AND kind='exo'", tid)
     data = json.loads(row[0]["data"]) if row else None
     T = f"/t/{tid}"
     which = r["which"]
     if which == "flagged":
         rows = []
-        for t in F.q("SELECT * FROM mail_threats WHERE tenant_id=? ORDER BY status='open' DESC, last_seen DESC", tid) \
-                if F.q("SELECT 1 FROM sqlite_master WHERE name='mail_threats'") else []:
+        for t in q("SELECT * FROM mail_threats WHERE tenant_id=? ORDER BY status='open' DESC, last_seen DESC", tid) \
+                if q("SELECT 1 FROM sqlite_master WHERE name='mail_threats'") else []:
             link = f"{T}/mail-threat/{t['id']}"
             rows.append([(t["status"], link), t["sev"], t["mailbox"], ((t["rule_name"] or t["kind"].replace("_", " ")), link),
                          "; ".join(json.loads(t["reasons"] or "[]")), (t["last_seen"] or "")[:16].replace("T", " ")])
@@ -692,8 +692,8 @@ def c_mail_rules(tid, r, search, window):
         uid = users.get(smtp_upn.get((addr or "").lower(), (addr or "").lower()))
         return (addr, f"{T}/user/{uid}") if uid else addr
     threats = {}
-    if F.q("SELECT 1 FROM sqlite_master WHERE name='mail_threats'"):
-        threats = {t["rule_key"]: t for t in F.q("SELECT id, rule_key, sev FROM mail_threats WHERE tenant_id=? AND status='open'", tid)}
+    if q("SELECT 1 FROM sqlite_master WHERE name='mail_threats'"):
+        threats = {t["rule_key"]: t for t in q("SELECT id, rule_key, sev FROM mail_threats WHERE tenant_id=? AND status='open'", tid)}
     def flag(key):
         t = threats.get(key)
         return (f"{t['sev']} threat #{t['id']}", f"{T}/mail-threat/{t['id']}") if t else ""
@@ -735,9 +735,6 @@ def c_mail_rules(tid, r, search, window):
                          "; ".join(f"{lab} {_list(t.get(k))}" for k, lab in (("RedirectMessageTo", "redirect to"),
                                    ("BlindCopyTo", "BCC"), ("AddToRecipients", "add recipient"), ("CopyTo", "copy to")) if t.get(k))
                          or "see description", flag(f"transport|{(t.get('Name') or '').strip().lower()}")])
-    if search:
-        ql = search.lower()
-        rows = [x for x in rows if ql in json.dumps(x, default=str).lower()]
     return ["Type", "Mailbox", "Rule", "Enabled", "Priority", "Conditions and actions (Exchange's description)", "Actions",
             "Flagged"], rows
 
