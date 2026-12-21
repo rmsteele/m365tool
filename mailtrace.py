@@ -5,6 +5,8 @@ Sources, all read-only:
   - Exchange message trace (Get-MessageTraceV2 / Get-MessageTraceDetailV2, 90 days kept by Microsoft), copied hourly
     into the mail_trace table so searches are instant, and asked live for anything newer.
   - Quarantine (Get-QuarantineMessage).
+  - Sophos Email quarantine, when a Sophos credential is saved: the hourly copy in sophos_quarantine, matched by the
+    Internet message ID (refreshed first if the copy is more than 10 minutes old).
   - The unified audit log the collector already stores: Send, Create, MailItemsAccessed (opened), Move,
     MoveToDeletedItems, SoftDelete, HardDelete, Defender detections (TIMailData) and quarantine actions, matched by
     the message's Internet message ID.
@@ -475,7 +477,7 @@ def history(tid, mid, when=None):
             elif ev == "Send external" and internal(r["recipient"]):
                 hm = re.search(r"Message sent to (\S+)(?: at (\S+))?", det_txt)
                 text = ("the message was sent out to an outside service" + (f" ({hm.group(1)})" if hm else "") +
-                        " for scanning before delivery; it comes back to Microsoft 365 afterwards")
+                        " for scanning before delivery; clean mail comes back to Microsoft 365 afterwards")
                 det_txt = ""
             elif ev == "Defer" and "detonation" in det_txt.lower():
                 text, det_txt = ("delivery waited while Microsoft Defender tested the message's links or attachments in a "
@@ -520,6 +522,37 @@ def history(tid, mid, when=None):
                               + (f" by policy {qm['PolicyName']}" if qm.get("PolicyName") else "")
                               + (f". Release status: {rel}" if rel else "")
                               + (f". It will be deleted automatically on {fmt_time(qm['Expires'])}" if qm.get("Expires") else "") + ".",
+                      "raw": None})
+    # 3b. Sophos Email quarantine (the hourly copy; refreshed when it is more than 10 minutes old)
+    sophos_recs = []
+    try:
+        import sophos as SO
+        if SO.configured():
+            lc = SO.last_copy(conn, tid)
+            if lc and lc.get("linked") and (utcnow() - parse(lc["taken"])).total_seconds() > 600:
+                SO.collect(conn, tid)
+            sophos_recs = SO.records_for(conn, tid, mid)
+            lc = SO.last_copy(conn, tid)
+            if lc and not lc.get("ok") and lc.get("linked"):
+                notes.append(f"Sophos quarantine check failed: {str(lc.get('error'))[:160]}")
+    except Exception as ex:
+        notes.append(f"Sophos quarantine check failed: {str(ex)[:160]}")
+    for sq in sophos_recs:
+        who_for = sq["for_recipient"] or sq["recipients"] or "the recipient"
+        if not subject:
+            subject = sq["subject"]
+        if sq["kind"] == "post-delivery":
+            txt = (f"Sophos Email took the message back out of {who_for}'s mailbox after it was delivered and put it in "
+                   f"post-delivery quarantine because of {SO.reason_text(sq['reason'])}")
+        else:
+            txt = (f"Sophos Email held the message for {who_for} in quarantine because of {SO.reason_text(sq['reason'])}, "
+                   "so it was not delivered")
+        if sq["reason_detail"]:
+            txt += f" ({SO.detail_text(sq['reason_detail'])})"
+        txt += (". It stays in Sophos quarantine until someone releases it or it expires (normally after 30 days); "
+                "release or delete it in Sophos Central. m365tool only reads.")
+        steps.append({"time": sq["quarantined"] or sq["received"], "who": "Sophos Email", "kind": "sophos", "text": txt,
+                      "link": "https://central.sophos.com/manage/email/quarantine", "link_text": "Sophos Central quarantine",
                       "raw": None})
     # 4. audit log records that name this message
     t0 = (center or utcnow() - dt.timedelta(days=KEEP_DAYS)) - dt.timedelta(days=2)
@@ -616,11 +649,11 @@ def history(tid, mid, when=None):
         for upn in check:
             found = locate(tid, upn, mid)
             copies += found or [{"mailbox": upn, "folder": None}]
-    rank = {"created": 0, "sent": 1, "transport": 2, "verdict": 3, "quarantine": 4, "outside": 5}
+    rank = {"created": 0, "sent": 1, "transport": 2, "verdict": 3, "quarantine": 4, "sophos": 4, "outside": 5}
     steps.sort(key=lambda s: ((s["time"] or "").rstrip("Z")[:19], rank.get(s["kind"], 9)))
     conn.close()
     return {"mid": mid, "sender": sender, "subject": subject, "recipients": recipients, "rows": rows, "steps": steps,
-            "copies": copies, "quarantine": quarantine, "notes": notes, "internal_sender": internal(sender),
+            "copies": copies, "quarantine": quarantine, "sophos": sophos_recs, "notes": notes, "internal_sender": internal(sender),
             "checked": iso(utcnow()), "perms": sorted(perms)}
 
 
@@ -641,7 +674,7 @@ def _pylist(v):
 def summary(h):
     """One plain paragraph: who sent it, where it went, where it is now."""
     if not h["rows"] and not h["steps"]:
-        return "Nothing was found for this message in message trace, the audit log or quarantine."
+        return "Nothing was found for this message in message trace, the audit log or either quarantine."
     parts = []
     first = h["rows"][0]["received"] if h["rows"] else h["steps"][0]["time"]
     parts.append(f"{h['sender'] or 'Someone'} sent “{h['subject'] or '(no subject)'}” on {fmt_time(first)}"
@@ -650,16 +683,30 @@ def summary(h):
     final = {}
     for r in sorted(h["rows"], key=lambda r: r["received"] or ""):
         final[r["recipient"]] = r          # a recipient can appear twice, e.g. out to a filtering service and back
+    held_at = {(x["for_recipient"] or "").lower() for x in h.get("sophos") or [] if x["kind"] == "quarantine"}
     st = {}
     for rc, r in final.items():
-        st.setdefault(r["status"] or "unknown", []).append(rc)
+        k = r["status"] or "unknown"
+        if k == "Delivered" and r.get("to_ip") and rc.lower() in held_at:
+            k = "HeldBySophos"              # Microsoft handed it to Sophos, and Sophos kept it
+        st.setdefault(k, []).append(rc)
     meaning = {"Delivered": "delivered", "Failed": "NOT delivered (failed)", "Quarantined": "held in quarantine",
                "FilteredAsSpam": "delivered to Junk (filtered as spam)", "Pending": "still being delivered",
                "Expanded": "sent to a group, which was expanded to its members", "GettingStatus": "still being checked",
-               "Resolved": "passed on to another address (an alias or forwarding)"}
+               "Resolved": "passed on to another address (an alias or forwarding)",
+               "HeldBySophos": "handed to Sophos Email for scanning, which kept it"}
     for k, v in st.items():
         txt = meaning.get(k, k)
         parts.append(f"{txt[:1].upper()}{txt[1:]}: {', '.join(v[:6])}" + (f" and {len(v) - 6} more" if len(v) > 6 else "") + ".")
+    sq = h.get("sophos") or []
+    held = sorted({x["for_recipient"] or x["recipients"] for x in sq if x["kind"] == "quarantine"})
+    pulled = sorted({x["for_recipient"] or x["recipients"] for x in sq if x["kind"] == "post-delivery"})
+    if held:
+        import sophos as SO
+        parts.append(f"Sophos Email held it in quarantine ({SO.reason_text(sq[0]['reason'])}) for {', '.join(held[:6])}, so it "
+                     "did not reach " + ("that mailbox." if len(held) == 1 else "those mailboxes."))
+    if pulled:
+        parts.append(f"Sophos Email removed it after delivery from: {', '.join(pulled[:6])}.")
     now = [c for c in h["copies"] if c.get("folder")]
     gone = [c["mailbox"] for c in h["copies"] if c.get("folder") is None and not c.get("error")]
     if now:

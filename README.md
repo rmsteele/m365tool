@@ -22,6 +22,7 @@ Standard library Python only (3.12); `openssl` is used to sign the client assert
 ## Rules
 
 - **Read-only against tenants.** Collection uses GET calls only. The single exception is starting audit feed subscriptions (`tools/startfeeds.py`), which changes no tenant data.
+- **Read-only against Sophos Central.** `sophos.py` sends the sign-in, GET requests, and Sophos Email's quarantine search, which Sophos offers only as a POST and which changes nothing. `search()` allows exactly the two search paths and no other POST; release, delete, clawback and download are never sent. The credential's role is Service Principal ReadOnly.
 - **Encryption rule.** Everything we hold about a tenant sits on encrypted storage. On the dev VM that is the LUKS disk mounted at `/data` (`/srv/m365tool` is bound to it).
 - **No secrets in git.** Certificates, keys, tenant IDs, the database and raw audit data live outside this folder (`/srv/m365tool/secrets`, `config`, `state`, `raw`). `.gitignore` blocks them as a second safeguard.
 - **Console navigation.** Every value links to more detail where possible, filters stack, and every page has a back arrow; Esc returns to the exact previous page.
@@ -117,6 +118,22 @@ The reports page has one tab per category and a finder across all tabs. Mail flo
 Email threats (6, from Defender records), Admin actions and audit (6), and sign-in and mailbox security analytics
 (impossible travel, password spray, failures then success, new IP per account, mailbox access by program and IP, bulk
 deletions) were added on Dec 21.
+
+## Sophos Central (`sophos.py`)
+
+Optional, per MSP: one Sophos Central API credential (role Service Principal ReadOnly) saved on the Settings page. A
+partner credential reaches every Sophos customer. Each Microsoft 365 tenant is linked to one Sophos customer, matched
+by name automatically or chosen on Settings (`state/sophos_map.json`). The hourly Exchange run (`exo.py`) then copies,
+per linked tenant:
+
+- Sophos Email quarantine and post-delivery quarantine (`sophos_quarantine`, 30 days back on the first run, then
+  incrementally). Records carry the Internet message ID, so message history, Find email and the gateway work match
+  them exactly to Microsoft's message trace.
+- Open Sophos Central alerts (`sophos_alerts`; an alert no longer listed was cleared in Sophos Central).
+
+Findings for the alert engine: open Sophos alerts (severity as Sophos rates it), mail pulled out of mailboxes after
+delivery (7 days), and a failing copy. Seven reports sit under Email threats. `python sophos.py test` checks the
+credential; `python sophos.py collect` copies now.
 
 ## Exchange rule inventory (`exo.py`, `exo_inventory.ps1`)
 

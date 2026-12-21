@@ -3,7 +3,7 @@
 auto-forwarding policies, read app-only and READ-ONLY through exo_inventory.ps1 (PowerShell 7 + Microsoft's
 ExchangeOnlineManagement module). Stored as the snapshot kind "exo"; feeds mailrules.inventory() and the
 "Mail rules" reports. Then copies new message trace rows (mailtrace.collect) for Find email and the Mail flow
-reports. Runs hourly from m365tool-exo.timer, then lets the alert engine evaluate.
+reports, and, when a Sophos credential is saved, Sophos Email quarantine and alerts (sophos.collect). Runs hourly from m365tool-exo.timer, then lets the alert engine evaluate.
 
 Needs, per tenant: the Office 365 Exchange Online application permission Exchange.ManageAsApp (admin consent) and the
 read-only Exchange roles given to the app (see README, "Exchange rule inventory").
@@ -89,6 +89,18 @@ def run():
                          (t["tenant_id"], "exo", iso(utcnow()), json.dumps({"last_error": str(ex)}), str(ex)))
             conn.commit()
             rc = 1
+    try:
+        import sophos
+        if sophos.configured():
+            for t in load_tenants():
+                r = sophos.collect(conn, t["tenant_id"])
+                if r.get("ok"):
+                    log.info("tenant %s: Sophos (%s): %d quarantine, %d post-delivery, %d open alert(s) copied",
+                             t["tenant_id"][:8], r.get("sophos_name"), r["quarantine"], r["post_delivery"], r["alerts"])
+                elif r.get("linked"):
+                    log.error("tenant %s: Sophos copy failed: %s", t["tenant_id"][:8], r.get("error"))
+    except Exception as ex:
+        log.error("sophos: %s", ex)
     try:
         import alerts
         alerts.run(conn)

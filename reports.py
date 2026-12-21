@@ -413,6 +413,19 @@ for _id, _title, _desc in (
         ("th_by_sender", "Threats by sender domain", "Which outside domains send you the most threats.")):
     rep(_id, "threats", _title, _desc, "custom", fn="threats", which=_id[3:])
 
+# ---- Sophos Email (copied hourly from Sophos Central when a Sophos credential is saved; see sophos.py)
+for _id, _title, _desc in (
+        ("so_quarantine", "Sophos Email quarantine", "Every message Sophos Email held back instead of delivering."),
+        ("so_dangerous", "Sophos: dangerous mail held", "Held for malware, dangerous links, phishing or impersonation: "
+         "everything Sophos quarantined except plain spam."),
+        ("so_post_delivery", "Sophos: pulled out after delivery", "Messages Sophos removed from a mailbox after they were "
+         "delivered. The user may have opened them first."),
+        ("so_by_reason", "Sophos quarantine by reason", "How much Sophos held, and why."),
+        ("so_by_recipient", "Sophos quarantine by recipient", "Whose mail Sophos holds most often."),
+        ("so_by_sender", "Sophos quarantine by sender domain", "Which outside domains Sophos blocks most."),
+        ("so_alerts", "Sophos Central alerts", "Alerts Sophos Central has raised for this customer that are still open.")):
+    rep(_id, "threats", _title, _desc, "custom", fn="sophos", which=_id[3:])
+
 # ---- admin actions and audit
 ev("ex_admin_all", "audit", "Every Exchange admin command", "Each Exchange setting change and who made it.", where="(record_type=1)")
 rep("admin_by_person", "audit", "Admin actions by person", "Exchange and Entra ID changes grouped by who made them.", "custom",
@@ -967,6 +980,56 @@ def c_threats(tid, r, q, window):
             "Sender checks", ""], out
 
 
+def c_sophos(tid, r, q, window):
+    import sophos as SO
+    which, T = r["which"], f"/t/{tid}"
+    if which == "alerts":
+        if not q("SELECT 1 FROM sqlite_master WHERE name='sophos_alerts'"):
+            return ["Raised (UTC)", "Severity", "Product", "Category", "Alert", "Person", "Device"], []
+        rows = q("SELECT * FROM sophos_alerts WHERE tenant_id=? AND seen IS NOT NULL AND raised>=? ORDER BY raised DESC",
+                 tid, since(window))
+        return ["Raised (UTC)", "Severity", "Product", "Category", "Alert", "Person", "Device"], \
+            [[(x["raised"] or "").replace("T", " ")[:16], (x["severity"] or "").title(), x["product"], x["category"],
+              (x["description"] or x["type"], "https://central.sophos.com/manage/overview/alerts"), x["person"] or "—",
+              x["device"] or "—"] for x in rows]
+    if not q("SELECT 1 FROM sqlite_master WHERE name='sophos_quarantine'"):
+        return ["Quarantined (UTC)", "For", "From", "Subject", "Reason"], []
+    cond, args = "tenant_id=? AND quarantined>=?", [tid, since(window)]
+    if which == "dangerous":
+        cond += " AND kind='quarantine' AND reason NOT IN ('spam', 'bulk')"
+    elif which == "post_delivery":
+        cond += " AND kind='post-delivery'"
+    elif which != "by_reason":
+        cond += " AND kind='quarantine'"
+    rows = q(f"SELECT * FROM sophos_quarantine WHERE {cond} ORDER BY quarantined DESC", *args)
+    if which in ("by_reason", "by_recipient", "by_sender"):
+        agg = collections.defaultdict(lambda: [0, ""])
+        for x in rows:
+            k = (SO.reason_text(x["reason"]) + (" (after delivery)" if x["kind"] == "post-delivery" else "")) \
+                if which == "by_reason" else x["for_recipient"] if which == "by_recipient" else \
+                ((x["envelope_sender"] or x["sender"] or "?").split("@")[-1])
+            agg[k][0] += 1
+            agg[k][1] = max(agg[k][1], x["quarantined"] or "")
+        col = {"by_reason": "Reason", "by_recipient": "Recipient", "by_sender": "Sender domain"}[which]
+        link = lambda k: url(f"{T}/report/" + ("so_post_delivery" if "after delivery" in k else "so_quarantine"
+                                                if k in ("spam", "bulk mail") else "so_dangerous"), w=window) \
+            if which == "by_reason" else \
+            url(f"{T}/mail-search", go=1, to=k) if which == "by_recipient" else url(f"{T}/mail-search", go=1, **{"from": "@" + k})
+        return [col, "Messages", "Last (UTC)"], [[(k, link(k)), v[0], v[1][:16].replace("T", " ")]
+                                                 for k, v in sorted(agg.items(), key=lambda kv: -kv[1][0])]
+    out = []
+    for x in rows:
+        mid = x["mime_id"]
+        link = url(f"{T}/message", mid=mid, d=(x["quarantined"] or "")[:10]) if mid else None
+        when = (x["quarantined"] or "").replace("T", " ")[:16]
+        out.append([(when, link) if link else when,
+                    x["for_recipient"] or x["recipients"], x["envelope_sender"] or x["sender"],
+                    (x["subject"] or "(no subject)", link) if link else (x["subject"] or "(no subject)"),
+                    SO.reason_text(x["reason"]) + (f" ({SO.detail_text(x['reason_detail'])})" if x["reason_detail"] else ""),
+                    x["direction"], x["client_ip"], x["attachments"] or 0])
+    return ["Quarantined (UTC)", "For", "From", "Subject", "Reason", "Direction", "Sending IP", "Attachments"], out
+
+
 def c_admin_by_person(tid, r, q, window):
     T = f"/t/{tid}"
     rows = q("SELECT user_id u, workload w, COUNT(*) n, COUNT(DISTINCT operation) ops, MIN(creation_time) first, MAX(creation_time) last "
@@ -1098,7 +1161,7 @@ def c_mbx_bulk_delete(tid, r, q, window):
 
 CUSTOM = {k[2:]: v for k, v in globals().items() if k.startswith("c_")}
 TIMED = {"events", "signins"}
-TIMED_CUSTOM = {"group_signins", "signins_device", "new_country", "audit_volume", "mailflow", "threats", "admin_by_person",
+TIMED_CUSTOM = {"group_signins", "signins_device", "new_country", "audit_volume", "mailflow", "threats", "sophos", "admin_by_person",
                 "si_travel", "si_spray", "si_brute", "si_new_ip", "mbx_clients", "mbx_ips", "mbx_bulk_delete"}
 
 

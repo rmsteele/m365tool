@@ -1288,6 +1288,16 @@ def p_mail_search(tid, params):
         if (r["received"] or "") < (m["r"]["received"] or "~"):
             m["r"] = r
     order = sorted(msgs.values(), key=lambda m: m["r"]["received"] or "", reverse=True)
+    held = {}
+    if q1("SELECT 1 FROM sqlite_master WHERE name='sophos_quarantine'"):
+        import sophos as SO
+        mids = [m["r"]["message_id"] for m in order[:500] if m["r"]["message_id"]]
+        for i in range(0, len(mids), 400):
+            chunk = mids[i:i + 400]
+            for x in q(f"SELECT mime_id, kind, reason FROM sophos_quarantine WHERE tenant_id=? AND mime_id IN "
+                       f"({','.join('?' * len(chunk))})", tid, *chunk):
+                held[x["mime_id"]] = ("Pulled out after delivery: " if x["kind"] == "post-delivery" else "Held: ") + \
+                    SO.reason_text(x["reason"])
     rows = []
     for m in order[:500]:
         r = m["r"]
@@ -1295,17 +1305,19 @@ def p_mail_search(tid, params):
         to = ", ".join(sorted(set(m["to"]))[:3]) + (f" +{len(set(m['to'])) - 3}" if len(set(m["to"])) > 3 else "")
         rows.append(((a(link, (r["received"] or "")[:16].replace("T", " ")) if link else e(r["received"])),
                      e(r["sender"]), e(to), a(link, r["subject"] or "(no subject)") if link else e(r["subject"]),
-                     e(", ".join(sorted(s for s in m["st"] if s))), a(link, "History ›") if link else ""))
+                     e(", ".join(sorted(s for s in m["st"] if s))),
+                     (f'<span class="sev High">Sophos</span> {e(held[r["message_id"]])}' if r["message_id"] in held else ""),
+                     a(link, "History ›") if link else ""))
     notes = "".join(f'<div class="card msg">{e(n)}</div>' for n in res["notes"])
     body += notes + f'<h2>{len(order):,} message(s)' + (" (showing the newest 500)" if len(order) > 500 else "") + \
         f'</h2><p class="muted">{e(res["start"][:10])} to {e(res["end"][:10])} · ' + \
         a(url(f"{T}/mail-search", **{k: v for k, v in f.items() if v}, go=1, fresh=1), "Search again") + "</p>" + \
-        table(["Received (UTC)", "From", "To", "Subject", "Delivery", ""], rows,
+        table(["Received (UTC)", "From", "To", "Subject", "Delivery", "Sophos quarantine", ""], rows,
               "No message matches. Check the dates, or use part of an address instead of the full name.")
     return page("Find email", crumbs, body)
 
 
-KIND_ICON = {"sent": "✉", "transport": "→", "verdict": "🛡", "quarantine": "⛔", "opened": "👁", "moved": "↪", "deleted": "🗑",
+KIND_ICON = {"sent": "✉", "transport": "→", "verdict": "🛡", "quarantine": "⛔", "sophos": "⛔", "opened": "👁", "moved": "↪", "deleted": "🗑",
              "purged": "✖", "outside": "🌐", "created": "✎", "changed": "✎", "other": "•"}
 
 
@@ -1359,7 +1371,8 @@ def p_message(tid, params):
              f'<code>{e(mid)}</code></p><ul><li>{a("https://admin.exchange.microsoft.com/#/messagetrace", "Exchange admin center: message trace")}'
              f' (paste the message ID)</li><li>{a("https://security.microsoft.com/threatexplorerv3", "Microsoft Defender: Explorer")}'
              f'</li><li>{a("https://purview.microsoft.com/audit/auditsearch", "Microsoft Purview: audit search")} (180 days of who did what)</li>'
-             f'<li>{a("https://security.microsoft.com/quarantine", "Microsoft Defender: quarantine")}</li></ul></details>')
+             f'<li>{a("https://security.microsoft.com/quarantine", "Microsoft Defender: quarantine")}</li>'
+             f'<li>{a("https://central.sophos.com/manage/email/quarantine", "Sophos Central: email quarantine")}</li></ul></details>')
     body += f'<p>{a(url(f"{T}/message", mid=mid, d=d, fresh=1), "Check again now")}</p>'
     return page(h["subject"] or "(no subject)", crumbs, body,
                 f'From {e(h["sender"] or "?")} · times are UTC · every step links to its source record')
@@ -1558,8 +1571,9 @@ def sophos_settings(c):
     cid = c.get("SOPHOS_CLIENT_ID", "")
     ph = "saved; leave blank to keep it" if c.get("SOPHOS_CLIENT_SECRET") else ""
     return f'''<h2>Sophos Central</h2><p class="muted">Read-only access to Sophos Central, for Sophos Email quarantine and
-alerts. m365tool only ever reads from Sophos: apart from signing in, every request it sends is a GET.</p>
-<div class="card">{state}</div>
+alerts. m365tool only ever reads from Sophos. Its requests are the sign-in, GET requests, and Sophos's quarantine
+search (a POST that only searches). It never releases, deletes or claws back mail.</p>
+<div class="card">{state}</div>{sophos_links(st)}
 <form class="set" method="post" action="/settings/sophos">{hidden()}<fieldset><legend>Sophos API credential</legend>
 <label for="SOPHOS_CLIENT_ID">Client ID</label><input id="SOPHOS_CLIENT_ID" name="SOPHOS_CLIENT_ID" type="text" value="{e(cid)}" autocomplete="off">
 <label for="SOPHOS_CLIENT_SECRET">Client secret <span class="hint">stored on the VM's encrypted disk; never shown again</span></label>
@@ -1573,6 +1587,71 @@ alerts. m365tool only ever reads from Sophos: apart from signing in, every reque
 Role: <b>Service Principal ReadOnly</b>. No other role.</li>
 <li>Sophos shows the client ID and secret once. Paste both above and click Save and test.</li></ol>
 <p class="muted">To stop m365tool's access, delete the credential in Sophos Central, or click Remove here.</p></details>'''
+
+
+def sophos_links(st):
+    """Which Sophos customer each Microsoft 365 tenant is, and the last hourly copy."""
+    import sophos as SO
+    if not st.get("ok"):
+        return ""
+    ts = st.get("tenants") or []
+    rows = []
+    for t in q("SELECT tenant_id, name FROM tenants ORDER BY name"):
+        tid = t["tenant_id"]
+        lk = SO.link(con(), tid)
+        cur = SO.load_map().get(tid) or "auto"
+        opts = [("auto", "Match by name" + (f" (now: {lk['tenant']['name']})" if lk["how"] == "name" else " (no match)")),
+                ("none", "Not a Sophos customer")] + [(x["id"], x["name"] or x["id"]) for x in ts]
+        sel = (f'<select name="link_{e(tid)}">' + "".join(f'<option value="{e(v)}"{" selected" if v == cur else ""}>{e(lab)}</option>'
+                                                         for v, lab in opts) + "</select>")
+        lc = SO.last_copy(con(), tid)
+        if not lk["tenant"]:
+            copy = "—"
+        elif not lc:
+            copy = "Not copied yet: the next hourly run copies it"
+        elif lc.get("ok"):
+            nq = q1("SELECT COUNT(*) FROM sophos_quarantine WHERE tenant_id=?", tid) or 0
+            copy = (f'{e(ago(lc["taken"]))}: {a(f"/t/{tid}/report/so_quarantine", f"{nq:,} quarantined message(s)")}, '
+                    f'{a(f"/t/{tid}/report/so_alerts", str(lc.get("alerts", 0)) + " open alert(s)")}')
+        else:
+            copy = f'<span class="sev High">Failed</span> {e(ago(lc["taken"]))}: {e(str(lc.get("error"))[:200])}'
+        rows.append((e(t["name"] or tid), sel, copy))
+    return (f'<form class="set" method="post" action="/settings/sophos/link">{hidden()}<fieldset><legend>Which Sophos customer '
+            f'is each tenant</legend>' + table(["Microsoft 365 tenant", "Sophos customer", "Last copy"], rows) +
+            '</fieldset><button class="btn" type="submit">Save links and copy now</button></form>')
+
+
+def save_sophos_links(f):
+    import sophos as SO
+    ids = {x["id"] for x in SO.status().get("tenants") or []}
+    m = SO.load_map()
+    for t in q("SELECT tenant_id FROM tenants"):
+        v = f.get("link_" + t["tenant_id"])
+        if v is None:
+            continue
+        if v == "auto":
+            m.pop(t["tenant_id"], None)
+        elif v == "none" or v in ids:
+            m[t["tenant_id"]] = v
+        else:
+            return False, "That Sophos customer is not one the credential reaches. Test the credential and try again."
+    SO.save_map(m)
+    done, wconn = [], db()             # the dashboard's own connection is read-only; the copy needs to write
+    for t in q("SELECT tenant_id, name FROM tenants"):
+        try:
+            r = SO.collect(wconn, t["tenant_id"])
+        except Exception:
+            wconn.close()
+            raise
+        if r.get("linked"):
+            if not r.get("ok"):
+                wconn.close()
+                return False, f'Links saved, but copying from Sophos failed: {r.get("error")}'
+            nq = q1("SELECT COUNT(*) FROM sophos_quarantine WHERE tenant_id=?", t["tenant_id"]) or 0
+            done.append(f'{t["name"]}: {nq:,} quarantined message(s) on file ({r["quarantine"] + r["post_delivery"]} '
+                        f'new or updated), {r["alerts"]} open alert(s)')
+    wconn.close()
+    return True, "Links saved. " + ("Copied from Sophos: " + "; ".join(done) + "." if done else "No tenant is linked to Sophos.")
 
 
 def save_sophos(f):
@@ -1703,6 +1782,8 @@ def post_route(path, f):
         return note(*save_email(f))
     if path == "/settings/sophos":
         return note(*save_sophos(f))
+    if path == "/settings/sophos/link":
+        return note(*save_sophos_links(f))
     if path == "/settings/sophos/test":
         return note(*sophos_test())
     if path == "/settings/sophos/remove":

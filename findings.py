@@ -3,6 +3,7 @@ import collections, datetime as dt, json, urllib.parse
 from m365lib import parse, utcnow
 
 MODERN_CLIENTS = {"Browser", "Mobile Apps and Desktop clients", ""}
+SOPHOS_SEV = {"high": "High", "medium": "Medium", "low": "Low"}
 _conn = None
 
 
@@ -222,6 +223,30 @@ def findings(tid):
     if spare:
         add("spare_licenses", "Info", f"{sum(v for _, v in spare)} paid license(s) unassigned",
             ", ".join(f"{k} ({v})" for k, v in spare), f"{T}/licenses")
+    # Sophos Central (only when a Sophos credential is saved and this tenant is linked to a Sophos customer)
+    if q("SELECT 1 FROM sqlite_master WHERE name='sophos_alerts'"):
+        sa = q("SELECT id, severity, description, product, raised FROM sophos_alerts WHERE tenant_id=? AND seen IS NOT NULL "
+               "ORDER BY raised DESC", tid)
+        if sa:
+            sev = min((SOPHOS_SEV.get(x["severity"], "Low") for x in sa), key=lambda v: SEV_ORDER[v])
+            lines = [f'- {(x["raised"] or "")[:16].replace("T", " ")} UTC, {x["severity"] or "?"}: {x["description"] or x["product"]}'
+                     for x in sa[:10]] + ([f"- and {len(sa) - 10} more."] if len(sa) > 10 else [])
+            add("sophos_alerts", sev, f"{len(sa)} open Sophos Central alert(s)",
+                "Alerts Sophos Central has raised and nobody has cleared yet. Review and clear them in Sophos Central.\n"
+                + "\n".join(lines), f"{T}/report/so_alerts", [x["id"] for x in sa])
+        pdq = q("SELECT id, for_recipient, subject FROM sophos_quarantine WHERE tenant_id=? AND kind='post-delivery' "
+                "AND quarantined>=?", tid, since7)
+        if pdq:
+            add("sophos_post_delivery", "Medium", f"{len(pdq)} message(s) pulled out of mailboxes by Sophos after delivery (7 days)",
+                "Sophos Email decided these were dangerous only after they reached the mailbox. The user may have opened "
+                "them or clicked a link first: check with " + ", ".join(sorted({x["for_recipient"] for x in pdq})[:6]) + ".",
+                f"{T}/report/so_post_delivery", [x["id"] for x in pdq])
+        lc = q("SELECT ok, data FROM snapshots WHERE tenant_id=? AND kind='sophos'", tid)
+        if lc and not lc[0]["ok"]:
+            d = json.loads(lc[0]["data"])
+            if d.get("linked"):
+                add("sophos_copy", "Medium", "Copying from Sophos Central is failing",
+                    f"The last attempt said: {d.get('error')}. Check the Sophos credential on the Settings page.", "/settings")
     last_run = q("SELECT finished, ok FROM runs WHERE tenant_id=? ORDER BY started DESC LIMIT 1", tid)
     if not last_run or utcnow() - parse(last_run[0]["finished"]) > dt.timedelta(hours=1):
         add("collector", "High", "Collector has not reported in over an hour",
