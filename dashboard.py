@@ -354,7 +354,8 @@ def tenant_name(tid):
 def tabs(tid, on):
     items = [("", "Overview"), ("/findings", "Findings"), ("/users", "Users"), ("/signins", "Sign-ins"),
              ("/activity", "Activity"), ("/roles", "Admin roles"), ("/ca", "Conditional Access"),
-             ("/licenses", "Licenses"), ("/score", "Secure Score"), ("/reports", "Reports"), ("/mail-search", "Find email")]
+             ("/licenses", "Licenses"), ("/score", "Secure Score"), ("/reports", "Reports"), ("/mail-search", "Find email"),
+             ("/mail-gateway", "Email gateway")]
     return '<nav class="tabs">' + "".join(
         f'<a class="{"on" if k == on else ""}" href="/t/{e(tid)}{k}">{e(v)}</a>' for k, v in items) + "</nav>"
 
@@ -1195,6 +1196,59 @@ FIELDS = (("from", "From", "Sender address or part of it, e.g. bob@contoso.com, 
           ("text", "Message text contains", "Words in the body (needs the Mail.Read permission)"))
 
 
+GW_ICON = {"ok": ("okb", "OK"), "warn": ("Medium", "Review"), "bad": ("High", "Problem"), "info": ("Info", "Info")}
+
+
+def p_gateway(tid, params):
+    """Email gateway coverage check (gateway.py): can outside mail reach a mailbox without the gateway?"""
+    import gateway as GW
+    T = f"/t/{tid}"
+    crumbs = tcrumbs(tid, (None, "Email gateway"))
+    j = job(("gateway", tid), lambda: GW.check(con(), tid), fresh=params.get("fresh") == "1")
+    if j["state"] != "done":
+        return page("Email gateway", crumbs, tabs(tid, "/mail-gateway") + f'<div class="card"><b>Checking…</b> '
+                    f'{int(_time.time() - j["started"])}s so far. This page refreshes by itself.</div>', refresh=2)
+    if j["error"]:
+        return page("Email gateway", crumbs, tabs(tid, "/mail-gateway") + f'<div class="card msg bad">Check failed: {e(j["error"])}</div>')
+    r = j["result"]
+    body = tabs(tid, "/mail-gateway")
+    if not r.get("ok"):
+        return page("Email gateway", crumbs, body + f'<div class="card">{e(r.get("error"))}</div>')
+    G = r.get("vendor") or "the gateway"
+    cls, word = GW_ICON[r.get("status", "info")]
+    body += (f'<div class="card"><span class="sev {cls}">{word}</span> <b>{e(r["summary"])}</b><br><span class="muted">From the '
+             f'Exchange inventory of {e(ago(r["taken"]))} and {GW.DAYS} days of message trace. '
+             f'{a(url(f"{T}/mail-gateway", fresh=1), "Check again now")}</span></div>')
+    rows = []
+    for c in r["checks"]:
+        k, w = GW_ICON[c["status"]]
+        extra = "".join(f'<br><span class="muted">{e(x)}</span>' for x in c["items"][:12])
+        links = " ".join(a(f"{T}/{h}", t + " ›") for t, h in c["links"])
+        rows.append((f'<span class="sev {k}">{w}</span>', f'<b>{e(c["title"])}</b><br>{e(c["text"])}{extra}'
+                     + (f"<br>{links}" if links else "")))
+    body += "<h2>Checks</h2>" + table(["", "What was checked"], rows)
+    ev = r.get("evidence")
+    if ev:
+        body += (f'<h2>Outside mail in the last {ev["days"]} days</h2>' + table(["What happened", "Messages#"], [
+            (f"Sent to {e(G)} and came back (delivered, or handled by Microsoft afterwards)", f'{ev["back"]:,}'),
+            (f"Sent to {e(G)} and not sent back ({e(G)} held, quarantined or blocked it)", f'{ev["held"]:,}'),
+            ("Stopped by Microsoft before it reached " + e(G) + " (rejected, failed or quarantined)", f'{ev["stopped"]:,}'),
+            (f"<b>Delivered without {e(G)}</b>", f'<b>{ev["direct"]:,}</b>'),
+            ("All outside messages", f'{ev["messages"]:,}')]))
+        if ev["direct_list"]:
+            body += table(["Received", "From", "To", "Subject"], [
+                (when(x["received"]), e(x["sender"]), e(x["recipient"]),
+                 a(url(f"{T}/message", mid=x["message_id"], d=(x["received"] or "")[:10]), x["subject"] or "(no subject)"))
+                for x in ev["direct_list"]])
+    body += "<h2>Your domains</h2>" + table(["Domain", "MX record", "How outside mail reaches it"], [
+        (e(x["domain"]), e(", ".join(x["mx"]) or "—"), f'<span class="sev {GW_ICON[x["status"]][0]}">{GW_ICON[x["status"]][1]}</span> {e(x["how"])}')
+        for x in r.get("domains") or []])
+    if r.get("gateway_ips"):
+        body += f'<p class="muted">{e(G)} sends mail back to Microsoft from {e(", ".join(r["gateway_ips"]))} (from the connector and rules).</p>'
+    return page("Email gateway", crumbs, body, f"Can outside mail reach a mailbox without passing through {e(G)}? "
+                "Read-only: nothing here changes the tenant.")
+
+
 def p_mail_search(tid, params):
     T = f"/t/{tid}"
     f = {k: (params.get(k) or "").strip()[:200] for k, _, _ in FIELDS}
@@ -1481,8 +1535,69 @@ def p_settings(params):
 alerts@ is best). Microsoft shows its consent page; accept it. That is the only step a client tenant needs.</li></ol>
 <p class="muted">m365tool can then send only as that one mailbox. To stop it, click Disconnect here, or remove the app under
 Enterprise applications in that tenant.</p></details>'''
-    return page("Settings", [("/", "All tenants"), (None, "Settings")], msg + form + exo_settings(),
+    return page("Settings", [("/", "All tenants"), (None, "Settings")], msg + form + sophos_settings(c) + exo_settings(),
                 "Changes here affect m365tool only. Nothing is ever written to a tenant.")
+
+
+def sophos_settings(c):
+    import sophos as SO
+    st = SO.status()
+    has = SO.configured(c)
+    if not has:
+        state = '<span class="sev Info">Not set up</span> No Sophos API credential saved.'
+    elif not st:
+        state = '<span class="sev Medium">Not tested</span> Saved; click Test the Sophos credential.'
+    elif st.get("ok"):
+        ts = st.get("tenants") or []
+        who = "Partner (MSP) credential" if st.get("kind") == "partner" else "Customer credential"
+        names = ", ".join(t.get("name") or "?" for t in ts[:40]) + (" …" if len(ts) > 40 else "")
+        state = (f'<span class="sev okb">Working</span> {who}, tested {e(ago(st["tested"]))}: it reaches {len(ts)} '
+                 f'Sophos customer(s).<br><span class="muted">{e(names)}</span>')
+    else:
+        state = f'<span class="sev High">Not working</span> Tested {e(ago(st.get("tested")))}: {e(st.get("error"))}'
+    cid = c.get("SOPHOS_CLIENT_ID", "")
+    ph = "saved; leave blank to keep it" if c.get("SOPHOS_CLIENT_SECRET") else ""
+    return f'''<h2>Sophos Central</h2><p class="muted">Read-only access to Sophos Central, for Sophos Email quarantine and
+alerts. m365tool only ever reads from Sophos: apart from signing in, every request it sends is a GET.</p>
+<div class="card">{state}</div>
+<form class="set" method="post" action="/settings/sophos">{hidden()}<fieldset><legend>Sophos API credential</legend>
+<label for="SOPHOS_CLIENT_ID">Client ID</label><input id="SOPHOS_CLIENT_ID" name="SOPHOS_CLIENT_ID" type="text" value="{e(cid)}" autocomplete="off">
+<label for="SOPHOS_CLIENT_SECRET">Client secret <span class="hint">stored on the VM's encrypted disk; never shown again</span></label>
+<input id="SOPHOS_CLIENT_SECRET" name="SOPHOS_CLIENT_SECRET" type="password" value="" placeholder="{e(ph)}" autocomplete="off">
+</fieldset><button class="btn" type="submit">Save and test</button></form>
+{f'<form class="inline" method="post" action="/settings/sophos/test">{hidden()}<button class="btn sec" type="submit">Test the Sophos credential</button></form>' if has else ""}
+{f'<form class="inline" method="post" action="/settings/sophos/remove">{hidden()}<button class="btn sec" type="submit">Remove the Sophos credential</button></form>' if has else ""}
+<details class="card" style="margin-top:16px"><summary><b>Creating the Sophos credential (once)</b></summary><ol>
+<li>Sign in to Sophos Central Partner as a Partner Super Admin (only that role can create API credentials).</li>
+<li>Settings &gt; API Credentials &gt; Add Credential. Name: <code>m365tool (read-only)</code>.
+Role: <b>Service Principal ReadOnly</b>. No other role.</li>
+<li>Sophos shows the client ID and secret once. Paste both above and click Save and test.</li></ol>
+<p class="muted">To stop m365tool's access, delete the credential in Sophos Central, or click Remove here.</p></details>'''
+
+
+def save_sophos(f):
+    import sophos as SO
+    cid = f.get("SOPHOS_CLIENT_ID", "").strip()
+    sec = f.get("SOPHOS_CLIENT_SECRET", "").strip()
+    if cid and not re.match(r"^[A-Za-z0-9-]{8,80}$", cid):
+        return False, "The client ID should look like 00000000-0000-0000-0000-000000000000."
+    if len(sec) > 500:
+        return False, "That secret is too long."
+    if not cid:
+        return False, "Paste the client ID."
+    if not (sec or ST.load().get("SOPHOS_CLIENT_SECRET")):
+        return False, "Paste the client secret."
+    ST.save({"SOPHOS_CLIENT_ID": cid, "SOPHOS_CLIENT_SECRET": sec})
+    SO.forget()
+    return sophos_test()
+
+
+def sophos_test():
+    import sophos as SO
+    st = SO.test(ST.load())
+    if st.get("ok"):
+        return True, f'Sophos credential works: it reaches {len(st.get("tenants") or [])} Sophos customer(s).'
+    return False, f'Saved, but the test failed: {st.get("error")}'
 
 
 def exo_settings():
@@ -1586,6 +1701,15 @@ def post_route(path, f):
     """POST handlers. Each returns the address to send the browser to."""
     if path == "/settings/email":
         return note(*save_email(f))
+    if path == "/settings/sophos":
+        return note(*save_sophos(f))
+    if path == "/settings/sophos/test":
+        return note(*sophos_test())
+    if path == "/settings/sophos/remove":
+        import sophos as SO
+        ST.save({}, clear=["SOPHOS_CLIENT_ID", "SOPHOS_CLIENT_SECRET"])
+        SO.forget()
+        return note(True, "Sophos credential removed from m365tool. Delete it in Sophos Central too.")
     if path == "/settings/email/test":
         return note(*AL.test_email(AL.conf()))
     if path == "/settings/oauth/start":
@@ -1625,6 +1749,7 @@ ROUTES = [
     (rf"/t/{TID}/finding/([a-z_]{{1,40}})/ai-(sent|preview)", lambda m, p: p_ai_text(m[1], m[2], m[3])),
     (rf"/t/{TID}/reports", lambda m, p: p_reports(m[1], p)),
     (rf"/t/{TID}/mail-search", lambda m, p: p_mail_search(m[1], p)),
+    (rf"/t/{TID}/mail-gateway", lambda m, p: p_gateway(m[1], p)),
     (rf"/t/{TID}/message", lambda m, p: p_message(m[1], p)),
     (rf"/t/{TID}/report/([a-z0-9_]{{1,40}})", lambda m, p: p_report(m[1], m[2], p)),
     (rf"/t/{TID}/users", lambda m, p: p_users(m[1], p)),

@@ -2,7 +2,8 @@
 m365tool Exchange Online inventory. READ-ONLY: only Get- cmdlets are called.
 Signs in app-only with the m365tool certificate (no secret) and writes one JSON document to stdout:
   mailboxes (forwarding settings), inbox rules per mailbox (hidden ones included and marked),
-  mail flow (transport) rules, outbound auto-forwarding policy, remote domain auto-forward setting.
+  mail flow (transport) rules, outbound auto-forwarding policy, remote domain auto-forward setting, connectors,
+  connection filter allow list and accepted domains.
 Run by exo.py; needs Exchange.ManageAsApp plus the m365tool read-only Exchange roles (see README).
 #>
 param(
@@ -52,12 +53,32 @@ $tr = Safe { Get-TransportRule -ResultSize Unlimited } 'Get-TransportRule'
 $out.transport_rules = @($tr | ForEach-Object {
     [ordered]@{ Name = "$($_.Name)"; State = "$($_.State)"; Mode = "$($_.Mode)"; Priority = "$($_.Priority)"
                 Description = "$($_.Description)"; RedirectMessageTo = Txt $_.RedirectMessageTo; BlindCopyTo = Txt $_.BlindCopyTo
-                AddToRecipients = Txt $_.AddToRecipients; CopyTo = Txt $_.CopyTo; WhenChanged = "$($_.WhenChanged)" }
+                AddToRecipients = Txt $_.AddToRecipients; CopyTo = Txt $_.CopyTo; WhenChanged = "$($_.WhenChanged)"
+                RouteMessageOutboundConnector = "$($_.RouteMessageOutboundConnector)"; SetSCL = Txt $_.SetSCL
+                SenderIpRanges = Txt $_.SenderIpRanges; ExceptIfSenderIpRanges = Txt $_.ExceptIfSenderIpRanges
+                RecipientDomainIs = Txt $_.RecipientDomainIs; SenderDomainIs = Txt $_.SenderDomainIs
+                SentToScope = "$($_.SentToScope)"; FromScope = "$($_.FromScope)"; StopRuleProcessing = [bool]$_.StopRuleProcessing }
 })
 $out.outbound_policies = @(Safe { Get-HostedOutboundSpamFilterPolicy } 'Get-HostedOutboundSpamFilterPolicy' | ForEach-Object {
     [ordered]@{ Name = "$($_.Name)"; AutoForwardingMode = "$($_.AutoForwardingMode)"; IsDefault = [bool]$_.IsDefault } })
 $out.remote_domains = @(Safe { Get-RemoteDomain } 'Get-RemoteDomain' | ForEach-Object {
     [ordered]@{ Name = "$($_.Name)"; DomainName = "$($_.DomainName)"; AutoForwardEnabled = [bool]$_.AutoForwardEnabled } })
+
+# Mail routing: connectors, connection filter allow list and accepted domains (for the email gateway coverage check)
+$inFields = 'Name','Enabled','ConnectorType','Comment','SenderIPAddresses','SenderDomains','TlsSenderCertificateName',
+            'RequireTls','RestrictDomainsToIPAddresses','RestrictDomainsToCertificate','TreatMessagesAsInternal',
+            'EFTestMode','EFSkipLastIP','EFSkipIPs','EFUsers','WhenChanged'
+$out.inbound_connectors = @(Safe { Get-InboundConnector } 'Get-InboundConnector' | ForEach-Object {
+    $c = $_; $o = [ordered]@{}; foreach ($f in $inFields) { $o[$f] = Txt $c.$f }; $o })
+$outFields = 'Name','Enabled','ConnectorType','Comment','SmartHosts','UseMXRecord','RecipientDomains','IsTransportRuleScoped',
+             'AllAcceptedDomains','TlsSettings','WhenChanged'
+$out.outbound_connectors = @(Safe { Get-OutboundConnector } 'Get-OutboundConnector' | ForEach-Object {
+    $c = $_; $o = [ordered]@{}; foreach ($f in $outFields) { $o[$f] = Txt $c.$f }; $o })
+$out.connection_filter = @(Safe { Get-HostedConnectionFilterPolicy } 'Get-HostedConnectionFilterPolicy' | ForEach-Object {
+    [ordered]@{ Name = "$($_.Name)"; IPAllowList = Txt $_.IPAllowList; EnableSafeList = [bool]$_.EnableSafeList } })
+$out.accepted_domains = @(Safe { Get-AcceptedDomain } 'Get-AcceptedDomain' | ForEach-Object {
+    [ordered]@{ DomainName = "$($_.DomainName)"; DomainType = "$($_.DomainType)"; Default = [bool]$_.Default
+                InitialDomain = [bool]$_.InitialDomain; IsCoexistenceDomain = [bool]$_.IsCoexistenceDomain } })
 
 Disconnect-ExchangeOnline -Confirm:$false | Out-Null
 if ($out.errors.Count -and -not $out.mailboxes.Count) { $out.ok = $false }

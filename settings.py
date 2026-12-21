@@ -20,6 +20,8 @@ FIELDS = [
     ("OAUTH_AUTHORITY", "Sign-in authority", "organizations", False),
     ("TEAMS_WEBHOOK_URL", "Teams webhook URL", "", True),
     ("DASHBOARD_BASE", "Dashboard address in alerts", "http://localhost:8443", False),
+    ("SOPHOS_CLIENT_ID", "Sophos client ID", "", False),
+    ("SOPHOS_CLIENT_SECRET", "Sophos client secret", "", True),
 ]
 DEFAULTS = {k: d for k, _, d, _ in FIELDS}
 SECRET = {k for k, _, _, s in FIELDS if s}
