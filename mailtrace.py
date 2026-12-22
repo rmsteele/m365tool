@@ -260,10 +260,11 @@ def folder_path(tid, upn, fid, cache):
             except Exception:
                 cache[key] = None
         f = cache[key]
-        if not f:
-            break
-        names.append(f.get("displayName") or "?")
-        fid, guard = f.get("parentFolderId"), guard + 1
+        if not f or not f.get("displayName"):
+            break          # the hidden root above Top of Information Store has no name and is its own parent
+        names.append(f["displayName"])
+        parent = f.get("parentFolderId")
+        fid, guard = (None if parent == fid else parent), guard + 1
     names = [n for n in reversed(names) if n not in ("Top of Information Store", "")]
     return " › ".join(names) or "?"
 
