@@ -483,8 +483,12 @@ def extract_links(msg):
     if msg.get("html"):
         h = html_scan(msg["html"])
         links += [(u, t, "link") for u, t in h["links"]] + [(f, "(form)", "form") for f in h["forms"] if f]
-    for u in URL_RX.findall(msg.get("text") or ""):
-        links.append((u.rstrip(".,;:!?"), "", "text"))
+    txt = msg.get("text") or ""
+    refanged = re.sub(r"(?i)\[\.\]|\(\.\)|\[dot\]|\{\.\}", ".", txt)     # "evil[.]com" as written in abuse reports
+    for u in URL_RX.findall(refanged):
+        u = u.rstrip(".,;:!?")
+        defanged = u.lower().startswith("hxxp") or (u not in txt and not u.lower().startswith("www."))
+        links.append((u, "", "defanged" if defanged else "text"))
     seen, out = set(), []
     for u, t, w in links:
         u = u.strip()
@@ -772,6 +776,9 @@ def link_info(url, shown, where):
         flags.append(("Medium", "Link points straight at a downloadable file."))
     if re.search(r"(?i)#[A-Za-z0-9+/=_-]*@|[?&#](e|email|mail|user|login_hint)=[^&]*(@|%40)", final):
         flags.append(("High", "Link carries the recipient's email address (pre-filled fake sign-in page pattern)."))
+    if where == "defanged":
+        # written as hxxp / [.] so it cannot be clicked: quoted as evidence (abuse reports, security notices), not a lure
+        flags = [("Info", "Quoted, defanged link (not clickable); checked as evidence only.")] + [("Info", t) for _, t in flags]
     return {"url": u0[:1500], "final": final[:1500], "wrapped_by": chain, "host": host, "domain": registrable(host),
             "shown": (shown or "")[:200], "where": where, "flags": flags}
 
@@ -1019,9 +1026,11 @@ class Protect:
             s = re.sub(r"(?<!\w)" + re.escape(name) + r"(?!\w)", ph, s, flags=re.I)
         for d in self.domains:
             s = re.sub(r"(?<![A-Za-z-])" + re.escape(d) + r"(?![\w-])", self._ph("domain", d), s, flags=re.I)
+            # the same domain with dashes, as in hosting names like name-example-com-s-account.workers.dev
+            s = re.sub(r"(?<![A-Za-z0-9])" + re.escape(d.replace(".", "-")) + r"(?![A-Za-z0-9])", self._ph("domain", d).replace(".", "-"), s, flags=re.I)
             label = d.split(".")[0]
             if len(label) >= 5 and d.endswith(".onmicrosoft.com") is False:
-                s = re.sub(r"(?<![\w-])" + re.escape(label) + r"(?![\w])", self._ph("domain", d).replace("domain", "org"), s, flags=re.I)
+                s = re.sub(r"(?<![A-Za-z0-9])" + re.escape(label) + r"(?![A-Za-z0-9])", self._ph("domain", d).replace("domain", "org"), s, flags=re.I)
 
         def ip(m):
             v = m.group(0)
@@ -1449,13 +1458,17 @@ def lookups(r, c):
         except Exception as ex:
             r["errors"].append(str(ex)[:200])
     # urlscan.io: search existing public scans for each link domain (never submits)
-    for dm in doms[:6]:
+    def us_target(l):       # on shared hosting (workers.dev, web.app ...) the whole host matters, not the platform's domain
+        h = l.get("host") or ""
+        return h if h and any(h == x or h.endswith("." + x) or (x in h and "." not in x) for x in ABUSED_HOSTS) else l["domain"]
+    targets = list(dict.fromkeys(us_target(l) for l in r["links"] if l.get("domain")))
+    for dm in targets[:6]:
         if dm in NEVER_BLOCK:
             continue
         try:
             us = urlscan_search(ukey, dm)
             for l in r["links"]:
-                if l["domain"] == dm:
+                if l.get("domain") and us_target(l) == dm:
                     l["urlscan"] = us
                     if us["malicious"]:
                         l["flags"].insert(0, ("High", f"urlscan.io: {us['malicious']} earlier public scan(s) of {dm} marked malicious."))
