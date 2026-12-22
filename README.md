@@ -51,7 +51,7 @@ Dashboard > Email check. Drop the email a customer forwarded (drag the attached 
 .eml/.msg; up to 35 MB), or paste the Internet headers and text. When the customer forwarded it as an attachment, the
 attached email is checked and the customer becomes the reply-to (choose "Check the outer email instead" to override).
 
-Pipeline (background job, about 20-60 s; longer with a free VirusTotal key):
+Pipeline (background job, usually 30-60 s; the AI verdict is most of it. A free VirusTotal key gets 4 ranked lookups a check, shared 4-a-minute across checks):
 
 1. Parse + static scan in a child process (`emailcheck.py _static <dir>`, 2.5 GB / 180 s CPU limits): headers, text,
    HTML (links with their shown text, forms, scripts), attachments: real file type (`file`), double extensions,

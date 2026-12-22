@@ -16,7 +16,7 @@ Nothing is ever opened, rendered or run. Links are never visited. Read-only towa
   emailcheck.py check <file> [reply-to]   run a check from the command line (prints the result JSON)
   emailcheck.py prune                     delete stored originals older than EMAILCHECK_KEEP_DAYS
 """
-import base64, collections, datetime as dt, email, email.header, email.policy, email.utils, hashlib, html, html.parser, io, ipaddress
+import base64, collections, concurrent.futures, datetime as dt, email, email.header, email.policy, email.utils, hashlib, html, html.parser, io, ipaddress
 import json, logging, os, re, shutil, socket, struct, subprocess, sys, threading, time, urllib.error, urllib.parse
 import urllib.request, zipfile
 from m365lib import ROOT, db, iso, utcnow
@@ -857,16 +857,22 @@ class VTQuota(RuntimeError):
 class VT:
     """VirusTotal v3, lookups only (GET). Free keys allow 4 requests a minute and 500 a day."""
 
+    _lock = threading.Lock()
+    _sent = collections.deque()      # times of recent requests, shared by every check (the limit is per key, per minute)
+
     def __init__(self, key, per_min=4):
-        self.key, self.gap, self.last, self.used = key, 60.0 / max(1, per_min), 0.0, 0
-        self.lock = threading.Lock()
+        self.key, self.per_min, self.used = key, max(1, per_min), 0
 
     def get(self, path):
-        with self.lock:
-            wait = self.last + self.gap - time.time()
-            if wait > 0:
-                time.sleep(wait)
-            self.last = time.time()
+        with VT._lock:               # up to per_min at once, then wait for the oldest to leave the 60 s window
+            while True:
+                now = time.time()
+                while VT._sent and now - VT._sent[0] >= 60.5:
+                    VT._sent.popleft()
+                if len(VT._sent) < self.per_min:
+                    break
+                time.sleep(60.5 - (now - VT._sent[0]))
+            VT._sent.append(time.time())
             self.used += 1
         code, j = http_json("https://www.virustotal.com/api/v3/" + path, {"x-apikey": self.key})
         if code == 404:
@@ -1432,14 +1438,13 @@ def lookups(r, c):
     for l in r["links"]:
         if l["domain"] and l["domain"] not in doms and not re.fullmatch(r"[\d.]+", l["domain"]):
             doms.append(l["domain"])
-    ages = {}
-    for dm in doms[:8]:
-        if dm in NEVER_BLOCK or dm == sd:
-            continue
+    def age_of(dm):
         try:
-            ages[dm] = domain_age(dm)
+            return dm, domain_age(dm)
         except Exception:
-            pass
+            return dm, None
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        ages = {dm: a for dm, a in pool.map(age_of, [d for d in doms[:8] if d not in NEVER_BLOCK and d != sd]) if a}
     for l in r["links"]:
         a = ages.get(l["domain"])
         if a:
@@ -1461,23 +1466,31 @@ def lookups(r, c):
     def us_target(l):       # on shared hosting (workers.dev, web.app ...) the whole host matters, not the platform's domain
         h = l.get("host") or ""
         return h if h and any(h == x or h.endswith("." + x) or (x in h and "." not in x) for x in ABUSED_HOSTS) else l["domain"]
-    targets = list(dict.fromkeys(us_target(l) for l in r["links"] if l.get("domain")))
-    for dm in targets[:6]:
-        if dm in NEVER_BLOCK:
-            continue
+    targets = [t for t in dict.fromkeys(us_target(l) for l in r["links"] if l.get("domain")) if t not in NEVER_BLOCK][:6]
+
+    def us_one(dm):
         try:
-            us = urlscan_search(ukey, dm)
-            for l in r["links"]:
-                if l.get("domain") and us_target(l) == dm:
-                    l["urlscan"] = us
-                    if us["malicious"]:
-                        l["flags"].insert(0, ("High", f"urlscan.io: {us['malicious']} earlier public scan(s) of {dm} marked malicious."))
+            return dm, urlscan_search(ukey, dm), None
         except Exception as ex:
-            r["errors"].append(f"urlscan.io {dm}: {ex}"[:200])
-            break
-    # VirusTotal: files first, then link URLs, then domains (free key: 4 a minute)
-    if vt:
-        budget = int(c.get("VT_MAX_PER_CHECK") or 12)
+            return dm, None, ex
+
+    def us_all():
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            for dm, us, ex in pool.map(us_one, targets):
+                if ex:
+                    r["errors"].append(f"urlscan.io {dm}: {ex}"[:200])
+                    continue
+                for l in r["links"]:
+                    if l.get("domain") and us_target(l) == dm:
+                        l["urlscan"] = us
+                        if us["malicious"]:
+                            l["flags"].insert(0, ("High", f"urlscan.io: {us['malicious']} earlier public scan(s) of {dm} marked malicious."))
+    # VirusTotal: files first, then the sender's domain, then the riskiest link URLs, then link domains.
+    # A free key allows 4 a minute, so a check uses 4 by default and never waits; a paid key (VT_PER_MIN above 4) gets 12.
+    def vt_all():
+        if not vt:
+            return
+        budget = int(c.get("VT_MAX_PER_CHECK") or (4 if vt.per_min <= 4 else 12))
 
         def take():
             nonlocal budget
@@ -1494,8 +1507,15 @@ def lookups(r, c):
                     break
                 except Exception as ex:
                     r["errors"].append(str(ex)[:200])
+        if sd and sd not in FREEMAIL and sd not in NEVER_BLOCK and take():
+            try:
+                info["vt"] = VT.summary(vt.get(f"domains/{sd}"), "domain", sd)
+                L.setdefault("vt_domains", {})[sd] = info["vt"]
+            except Exception as ex:
+                r["errors"].append(str(ex)[:200])
+        rank = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Info": 4}
         seen = set()
-        for l in sorted(r["links"], key=lambda l: -len(l["flags"])):
+        for l in sorted(r["links"], key=lambda l: (min([rank.get(f[0], 4) for f in l["flags"]] or [5]), -len(l["flags"]))):
             u = l["final"]
             if not u.lower().startswith("http") or u in seen or l["domain"] in NEVER_BLOCK:
                 continue
@@ -1512,8 +1532,8 @@ def lookups(r, c):
                 break
             except Exception as ex:
                 r["errors"].append(str(ex)[:200])
-        for dm in ([sd] if sd and sd not in FREEMAIL else []) + doms:
-            if dm in NEVER_BLOCK or not take():
+        for dm in doms:
+            if dm in NEVER_BLOCK or dm in L.get("vt_domains", {}) or not take():
                 continue
             try:
                 s = VT.summary(vt.get(f"domains/{dm}"), "domain", dm)
@@ -1529,6 +1549,10 @@ def lookups(r, c):
             except Exception as ex:
                 r["errors"].append(str(ex)[:200])
         L["vt_used"] = vt.used
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:      # urlscan.io and VirusTotal at the same time
+        for f in [pool.submit(us_all), pool.submit(vt_all)]:
+            f.result()
 
 
 def prelim_verdict(r):
