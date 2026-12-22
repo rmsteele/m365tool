@@ -152,6 +152,16 @@ dialog.about::backdrop{background:rgba(15,23,42,.55)}
 .aboutbox .name svg{width:48px;height:48px}.aboutbox .name b{font-size:32px;color:var(--navy)}.aboutbox .line{display:block;width:max-content;max-width:100%;margin:0 auto 5px;font-size:13px}
 .aboutbox .desc{font-size:14px;margin-bottom:15px}.aboutbox .lic{color:var(--muted);margin-bottom:15px}
 .aboutbox img{display:block;margin:30px auto 20px;max-width:100%;height:auto}.aboutbox .btn{width:100px;justify-content:center;margin:0}
+.drop{display:flex;gap:16px;align-items:center;border:2px dashed #9fb3cc;border-radius:10px;padding:22px;background:#f6f9fc;cursor:pointer}
+.drop:hover,.drop.over{border-color:var(--teal);background:#ecfdf8}.drop.has{border-style:solid;border-color:var(--teal)}
+.drop .i.big{width:44px;height:44px;flex:none}.drop .fname{margin-top:6px;font-weight:600;color:var(--navy)}
+.ecup textarea,form.set textarea{width:100%;max-width:900px;box-sizing:border-box;font:12px/1.4 ui-monospace,Consolas,monospace;padding:8px;
+border:1px solid var(--line);border-radius:6px}.ecup label{display:block;margin:14px 0 4px}.ecup input[type=email]{width:100%;max-width:420px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;font:inherit}
+form.ecreply textarea{font:14px/1.45 Calibri,Arial,sans-serif}
+.verdict{border-left:6px solid var(--info)}.verdict.v-Critical{border-left-color:var(--crit);background:#fff5f4}.verdict.v-High{border-left-color:var(--high)}
+.verdict.v-Medium{border-left-color:var(--med)}.verdict.v-okb{border-left-color:var(--ok);background:#f2fbf6}.verdict .vline{display:flex;gap:10px;align-items:center}
+.verdict .vline .sev{font-size:14px;padding:3px 12px}.verdict .vhead{font-size:17px;font-weight:600;margin-top:8px;color:var(--navy)}
+code.url,code.hash{word-break:break-all;font-size:12px}.copyrow{margin-bottom:-6px}.copyrow .btn{margin-top:4px}
 .titlebar{display:flex;align-items:center;gap:12px}.back{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:8px;border:1px solid var(--line);background:var(--card);font-size:20px;color:var(--ink)}.back:hover{border-color:var(--accent);text-decoration:none}svg a rect:hover{opacity:.75}.pager{margin:10px 0}.pager a{margin-right:12px}
 """
 
@@ -167,10 +177,59 @@ NAV_JS = """(function(){
   }
   document.addEventListener('keydown', function(ev){
     if (document.querySelector('dialog[open]')) return;       // Esc closes the open dialog instead
+    var t = ev.target;                                         // Esc while typing in a field never leaves the page
+    if (t && t.closest && t.closest('input,textarea,select,[contenteditable]')) return;
     if (ev.key === 'Escape' && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey) { ev.preventDefault(); goBack(); }
   });
   if (b) b.addEventListener('click', function(ev){
     if (ev.button === 0 && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) { ev.preventDefault(); goBack(); }
+  });
+})();
+/* Copy buttons: data-copy names the element whose text (or value) goes to the clipboard. */
+document.querySelectorAll('[data-copy]').forEach(function(btn){
+  btn.addEventListener('click', function(){
+    var el = document.getElementById(btn.getAttribute('data-copy')); if (!el) return;
+    var txt = el.value !== undefined && el.tagName !== 'PRE' ? el.value : el.textContent;
+    navigator.clipboard.writeText(txt).then(function(){ var o = btn.textContent; btn.textContent = 'Copied'; setTimeout(function(){ btn.textContent = o; }, 1500); });
+  });
+});
+/* Email check drop box: drop or choose a file, paste a copied file, or paste headers + text; uploads the raw bytes. */
+(function(){
+  var z = document.getElementById('ecdrop'); if (!z) return;
+  var ta = document.getElementById('ecpaste'), rt = document.getElementById('ecreply'), st = document.getElementById('ecstatus'),
+      go = document.getElementById('ecgo'), max = +z.getAttribute('data-max'), picked = null;
+  var fi = document.createElement('input'); fi.type = 'file'; fi.accept = '.eml,.msg,message/rfc822,application/vnd.ms-outlook,*/*'; fi.hidden = true;
+  z.appendChild(fi);
+  function show(t, bad){ st.textContent = t; st.className = 'msg' + (bad ? ' bad' : ''); st.hidden = false; }
+  function pick(f){ if (!f) return; picked = f; z.classList.add('has');
+    z.querySelector('.fname').textContent = 'Ready: ' + f.name + ' (' + Math.max(1, Math.round(f.size / 1024)) + ' KB). Click "Check this email".'; }
+  z.addEventListener('dragover', function(ev){ ev.preventDefault(); z.classList.add('over'); });
+  z.addEventListener('dragleave', function(){ z.classList.remove('over'); });
+  z.addEventListener('drop', function(ev){
+    ev.preventDefault(); z.classList.remove('over');
+    var dt = ev.dataTransfer;
+    if (dt.files && dt.files.length) { pick(dt.files[0]); }
+    else { var t = dt.getData('text/plain'); if (t) { ta.value = t; show('Dropped text was put in the paste box.'); } else show('Nothing usable was dropped. In Outlook, drag the attachment, or save it and drop the file.', true); }
+  });
+  z.addEventListener('click', function(ev){ if (ev.target !== fi) fi.click(); });
+  z.addEventListener('keydown', function(ev){ if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); fi.click(); } });
+  fi.addEventListener('change', function(){ pick(fi.files[0]); });
+  document.addEventListener('paste', function(ev){
+    var f = ev.clipboardData && ev.clipboardData.files;
+    if (f && f.length && ev.target !== ta) { ev.preventDefault(); pick(f[0]); }
+  });
+  go.addEventListener('click', function(){
+    var body, name;
+    if (picked) { body = picked; name = picked.name; }
+    else if (ta.value.trim()) { body = new Blob([ta.value], {type: 'text/plain'}); name = 'pasted.txt'; }
+    else { show('Drop or choose the email first, or paste its headers and text.', true); return; }
+    if (body.size > max) { show('Too big: the limit is ' + Math.round(max / 1048576) + ' MB.', true); return; }
+    go.disabled = true; show('Uploading…');
+    fetch('/email-check/upload', {method: 'POST', body: body, headers: {'Content-Type': 'application/octet-stream',
+          'X-CSRF': z.getAttribute('data-csrf'), 'X-Filename': encodeURIComponent(name), 'X-Reply-To': rt.value.trim()}})
+      .then(function(r){ return r.json().then(function(j){ return {ok: r.ok, j: j}; }); })
+      .then(function(x){ if (x.ok && x.j.id) location.href = '/email-check/' + x.j.id; else { go.disabled = false; show(x.j.error || 'Upload failed.', true); } })
+      .catch(function(err){ go.disabled = false; show('Upload failed: ' + err, true); });
   });
 })();
 /* About box: opens over the current page; OK, Esc or a click outside closes it. The logo is about 84% as wide as the
@@ -312,7 +371,7 @@ def page(title, crumbs, body, sub="", refresh=None):
     return f"""<!doctype html><html><head><meta charset="utf-8"><title>{e(title)} · m365tool</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">{f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh else ""}{ICON_LINKS}<style>{CSS}</style></head><body>
 {IC.sprite()}<header><a class="brand" href="/" title="{e(V.PRODUCT)} {e(V.display_version())}">{icon("app", "ilogo")}<b>m365tool</b></a>
-<a href="/">{icon("tenants")}All tenants</a><a href="/findings">{icon("findings")}All findings</a><a href="/mail-threats">{icon("mailthreat")}Mail threats{badge}</a><a href="/reports">{icon("reports")}Reports</a><a href="/alerts">{icon("alerts")}Alerts</a><a href="/health">{icon("health")}Collector health</a><a href="/settings">{icon("settings")}Settings</a><a id="aboutlink" href="/about">{icon("about")}About</a>
+<a href="/">{icon("tenants")}All tenants</a><a href="/findings">{icon("findings")}All findings</a><a href="/mail-threats">{icon("mailthreat")}Mail threats{badge}</a><a href="/reports">{icon("reports")}Reports</a><a href="/email-check">{icon("verdict")}Email check</a><a href="/alerts">{icon("alerts")}Alerts</a><a href="/health">{icon("health")}Collector health</a><a href="/settings">{icon("settings")}Settings</a><a id="aboutlink" href="/about">{icon("about")}About</a>
 <span class="sp"></span><span class="muted">dev · tenant read-only · times UTC · Esc = back</span><a class="ver" href="/about" title="About m365tool">v{e(V.SHORT)} · Build {V.BUILD}</a></header>
 {mail_banner(mts)}<div class="crumbs">{cr}</div><main><div class="titlebar">{back}<h1>{e(title)}</h1></div>
 {f'<div class="sub">{sub}</div>' if sub else ''}{body}</main><dialog id="about" class="about" aria-label="About m365tool">{about_box(True)}</dialog><script src="/static/nav.js"></script></body></html>"""
@@ -1531,13 +1590,18 @@ def csrf():
     return hmac.new(CSRF_KEY, b"settings", "sha256").hexdigest()
 
 
-def note(ok, text):
+def note(ok, text, base="/settings"):
     k = secrets.token_urlsafe(8)
     with MSG_LOCK:
         if len(MSGS) > 50:
             MSGS.clear()
         MSGS[k] = (ok, text)
-    return "/settings?m=" + k
+    return base + "?m=" + k
+
+
+def shown_note(params):
+    m = MSGS.get(params.get("m", ""))
+    return f'<div class="msg {"ok" if m[0] else "bad"}">{e(m[1])}</div>' if m else ""
 
 
 def hidden():
@@ -1612,7 +1676,7 @@ def p_settings(params):
 alerts@ is best). Microsoft shows its consent page; accept it. That is the only step a client tenant needs.</li></ol>
 <p class="muted">m365tool can then send only as that one mailbox. To stop it, click Disconnect here, or remove the app under
 Enterprise applications in that tenant.</p></details>'''
-    return page("Settings", [("/", "All tenants"), (None, "Settings")], msg + form + sophos_settings(c) + exo_settings(),
+    return page("Settings", [("/", "All tenants"), (None, "Settings")], msg + form + sophos_settings(c) + ec_settings(c) + exo_settings(),
                 "Changes here affect m365tool only. Nothing is ever written to a tenant.")
 
 
@@ -1857,6 +1921,11 @@ def post_route(path, f):
         return note(True, "Sophos credential removed from m365tool. Delete it in Sophos Central too.")
     if path == "/settings/email/test":
         return note(*AL.test_email(AL.conf()))
+    if path == "/settings/emailcheck":
+        return note(*save_ec_settings(f))
+    m = re.fullmatch(r"/email-check/(\d{1,9})/(draft|rerun)", path)
+    if m:
+        return ec_action(int(m[1]), m[2], f)
     if path == "/settings/oauth/start":
         try:
             return mailsend.start(ST.load())
@@ -1876,6 +1945,432 @@ def oauth_callback(params):
         return note(False, f"Microsoft sign-in did not complete: {ex}")
 
 
+# ---------------------------------------------------------------- email check (emailcheck.py)
+import emailcheck as EC
+
+VERDICT_SEV = {"Phishing": "Critical", "Malware": "Critical", "Fraud / business email compromise": "Critical", "Scam": "High",
+               "Spam": "Medium", "Marketing or bulk (legitimate sender)": "Low", "Legitimate": "okb", "Suspicious, unclear": "Medium"}
+APWG = "reportphishing@apwg.org"
+
+
+def ec_rows(limit=50):
+    if not q1("SELECT 1 FROM sqlite_master WHERE name='email_checks'"):
+        return []
+    return con().execute("SELECT id, created, status, verdict, risk, confidence, subject, sender, reply_to, filename "
+                         "FROM email_checks ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
+
+def vbadge(verdict, risk=None):
+    if not verdict:
+        return '<span class="sev Info">…</span>'
+    return f'<span class="sev {VERDICT_SEV.get(verdict, "Info")}">{e(verdict)}</span>'
+
+
+def p_email_check(params):
+    c = ST.load()
+    ai_on = __import__("analyst").conf().get("AI_ENABLED") == "1"
+    svc = [("ClamAV", bool(EC.clamd_version())), ("AI analysis", ai_on), ("VirusTotal", bool(c.get("VT_API_KEY"))),
+           ("Google Safe Browsing", bool(c.get("GSB_API_KEY"))), ("urlscan.io search", True), ("DNS and domain age", True),
+           ("Outlook drafts", bool(mailsend.status().get("refresh_token")))]
+    chips = " ".join(f'<span class="sev {"okb" if ok else "Info"}">{e(n)}</span>' for n, ok in svc)
+    up = f'''<div class="card ecup">
+<div id="ecdrop" class="drop" data-csrf="{csrf()}" data-max="{EC.MAX_UPLOAD}" tabindex="0" role="button" aria-label="Drop an email here or click to choose a file">
+{icon("email", "i big")}<div><b>Drop the suspicious email here</b>, or click to choose it.<br>
+<span class="muted">Outlook: drag the attached email (or the message itself) out of Outlook onto this box. .msg and .eml files,
+any attachments included, up to {EC.MAX_UPLOAD // 1048576} MB. You can also paste a copied file with Ctrl+V.</span>
+<div class="fname"></div></div></div>
+<label for="ecpaste"><b>Or paste</b> <span class="hint">the Internet headers (Outlook: File &gt; Properties) and then the message text</span></label>
+<textarea id="ecpaste" rows="7" spellcheck="false" placeholder="Received: from …&#10;Authentication-Results: …&#10;From: …&#10;Subject: …&#10;&#10;Message text…"></textarea>
+<label for="ecreply"><b>Reply to</b> <span class="hint">the customer who asked; filled in automatically when they forwarded it as an attachment</span></label>
+<input id="ecreply" type="email" placeholder="customer@example.com" autocomplete="off">
+<div><button id="ecgo" class="btn" type="button">{icon("verdict")}Check this email</button></div>
+<div id="ecstatus" class="msg" hidden></div>
+<p class="muted">Nothing in the email is opened, displayed or clicked. Attachments are scanned in an isolated process and
+deleted after scanning; the uploaded email is kept {e(c.get("EMAILCHECK_KEEP_DAYS") or "30")} days for re-checks and reporting.</p>
+<p>{chips} <a href="/settings#emailcheck">Set up</a></p></div>'''
+    rows = [(a(f"/email-check/{r[0]}", when(r[1])), vbadge(r[3]) if r[2] == "done" else
+             ('<span class="sev Info">running</span>' if r[2] == "running" else '<span class="sev High">failed</span>'),
+             e(r[5] or ""), a(f"/email-check/{r[0]}", r[6] or r[9] or "(no subject)"), e(r[7] or ""), e(r[8] or ""))
+            for r in ec_rows()]
+    return page("Email check", [("/", "All tenants"), (None, "Email check")],
+                shown_note(params) + up + "<h2>Earlier checks</h2>" +
+                table(["Checked (UTC)", "Verdict", "Confidence", "Subject", "Sender", "Reply to"], rows, "No emails checked yet."),
+                "Drop in an email a customer is worried about: it is checked for malware, phishing and spam, and you get a report, "
+                "the block-list steps and a reply for the customer.")
+
+
+def sev_list(flags):
+    if not flags:
+        return '<span class="muted">none</span>'
+    return "<br>".join(f'<span class="sev {e(s)}">{e(s)}</span> {e(t)}' for s, t in flags)
+
+
+def ec_link_cell(l):
+    out = f'<code class="url">{e(l["final"][:300])}</code>'
+    if l["final"] != l["url"]:
+        out += f'<br><span class="muted">wrapped by {e(", ".join(l["wrapped_by"]))}</span>'
+    return out
+
+
+def ec_lookup_cell(l):
+    bits = []
+    if l.get("vt"):
+        v = l["vt"]
+        bits.append(f'VirusTotal: <a href="{e(v["link"])}" rel="noreferrer">{e(v["text"])}</a>' if v.get("link") else f'VirusTotal: {e(v["text"])}')
+    if l.get("vt_domain") and l["vt_domain"].get("known"):
+        bits.append(f'Domain on VirusTotal: <a href="{e(l["vt_domain"]["link"])}" rel="noreferrer">{e(l["vt_domain"]["text"])}</a>')
+    if l.get("gsb"):
+        bits.append("Safe Browsing: " + e(", ".join(l["gsb"])))
+    if l.get("urlscan"):
+        bits.append(f'urlscan.io: <a href="{e(l["urlscan"]["link"])}" rel="noreferrer">{e(l["urlscan"]["text"])}</a>')
+    if l.get("domain_age"):
+        da = l["domain_age"]
+        bits.append(f'Registered {e(da.get("registered"))} ({e(da.get("days"))} days)' + (f', {e(da["registrar"])}' if da.get("registrar") else ""))
+    return "<br>".join(bits) or '<span class="muted">—</span>'
+
+
+def copy_block(ident, text, label="Copy", nowrap=False):
+    wrap = "" if nowrap else ' style="white-space:pre-wrap;word-break:break-word"'
+    return (f'<div class="copyrow"><button class="btn sec" type="button" data-copy="{ident}">{e(label)}</button></div>'
+            f'<pre id="{ident}"{wrap}>{e(text)}</pre>')
+
+
+def p_ec_one(cid, params):
+    d = EC.load(cid)
+    if not d:
+        return None
+    crumbs = [("/", "All tenants"), ("/email-check", "Email check"), (None, f"Check {cid}")]
+    msg = shown_note(params)
+    if d["status"] == "running":
+        return page("Checking the email…", crumbs, msg + f'<div class="card"><b>{e(d["stage"] or "Working")}…</b> '
+                    f'This takes about 20-60 seconds (longer with VirusTotal on a free key: 4 lookups a minute). '
+                    f'This page refreshes by itself.</div>', refresh=2)
+    if d["status"] == "error":
+        return page(f"Check {cid} failed", crumbs, msg + f'<div class="msg bad">{e(d["error"])}</div>' + ec_rerun_form(d, None))
+    r = d["result"]
+    h = r["headers_analysis"]
+    ai = r.get("ai") or {}
+    verdict, conf_, risk = d["verdict"], d["confidence"], d["risk"]
+    T = f'/t/{r["tenant_id"]}' if r.get("tenant_id") else None
+    out = [msg]
+    out.append(f'''<div class="card verdict v-{VERDICT_SEV.get(verdict, "Info")}">
+<div class="vline">{vbadge(verdict)} <span class="sev {e(risk if risk != "None" else "okb")}">Risk: {e(risk)}</span>
+<span class="muted">Confidence: {e(conf_)}</span></div>
+<div class="vhead">{e(ai.get("headline") or "")}</div></div>''')
+    if r.get("ai_error"):
+        out.append(f'<div class="msg bad">AI analysis did not run ({e(r["ai_error"])}); the verdict above is the rule-based estimate. '
+                   f'Re-run the check once it is fixed.</div>')
+    for lim in r.get("limits") or []:
+        out.append(f'<div class="msg">{e(lim)}</div>')
+    wr = r.get("wrapper")
+    if wr and not wr.get("error"):
+        out.append(f'<div class="card muted">This was forwarded as an attachment by <b>{e(r.get("reporter") or "?")}</b>; the check is of the '
+                   f'attached email "{e(wr.get("attachment_name"))}"' + (f' (it had {wr["other_attached_emails"]} more attached email(s); '
+                   f'drop those in separately)' if wr.get("other_attached_emails") else "") + '.</div>')
+    if ai.get("summary"):
+        out.append(f'<h2>What it is</h2><div class="card"><p>{e(ai["summary"])}</p>'
+                   + (f'<p><b>The lure:</b> {e(ai["lure"])}</p>' if ai.get("lure") and ai["lure"].lower() != "none" else "") + "</div>")
+    if ai.get("evidence"):
+        cls = {"Malicious": "High", "Legitimate": "okb", "Neutral": "Info"}
+        out.append("<h2>Evidence</h2><div class=\"card\">" + "<br>".join(
+            f'<span class="sev {cls.get(x["direction"], "Info")}">{e(x["direction"])}</span> {e(x["point"])}' for x in ai["evidence"]) + "</div>")
+    # reply to the customer
+    ce = r.get("customer_email")
+    drafts = d.get("drafts") or {}
+    if ce:
+        dr = drafts.get("reply")
+        made = (f'<div class="msg ok">Draft created {e(ago(dr["created"]))}' + (" as a reply in the customer's thread" if dr.get("as_reply") else "") +
+                f'. Open Outlook &gt; Drafts' + (f', or <a href="{e(dr["webLink"])}" target="_blank" rel="noreferrer">open it in Outlook on the web</a>' if dr.get("webLink") else "") +
+                ".</div>") if dr else ""
+        acct = mailsend.status().get("account")
+        out.append(f'''<h2>{icon("email")}Reply to the customer</h2>{made}
+<form class="set ecreply" method="post" action="/email-check/{cid}/draft">{hidden()}<input type="hidden" name="kind" value="reply">
+<label for="rto">To</label><input id="rto" name="to" type="text" value="{e(ce["to"])}" placeholder="customer@example.com" autocomplete="off">
+<label for="rsub">Subject</label><input id="rsub" name="subject" type="text" value="{e(ce["subject"])}">
+<label for="rbody">Message <span class="hint">edit freely; your Outlook signature is not added automatically (set one in Settings &gt; Email check)</span></label>
+<textarea id="rbody" name="body" rows="16">{e(ce["body"])}</textarea>
+<button class="btn" type="submit">{icon("email")}Create Outlook draft</button>
+<button class="btn sec" type="button" data-copy="rbody">Copy text</button>
+<a class="btn sec" href="/email-check/{cid}/reply.eml">{icon("download")}Download .eml</a></form>
+<p class="muted">{f"The draft goes into the Drafts folder of {e(acct)}; nothing is sent." if acct else "Connect a Microsoft 365 mailbox in Settings to create drafts; until then, use Copy text or Download .eml (opens in Outlook as a new message)."}</p>''')
+    # what the reporter should do
+    if ai.get("user_actions") or ai.get("if_interacted"):
+        out.append("<h2>What the customer should do</h2><div class=\"grid2\">"
+                   f'<div class="card"><b>Now</b><ul>{"".join(f"<li>{e(x)}</li>" for x in ai.get("user_actions") or [])}</ul></div>'
+                   f'<div class="card"><b>If they clicked, opened it, typed a password, replied or paid</b><ul>'
+                   f'{"".join(f"<li>{e(x)}</li>" for x in ai.get("if_interacted") or []) or "<li>Nothing extra: it is harmless.</li>"}</ul></div></div>')
+    # block
+    blocks = ai.get("block") or []
+    if blocks:
+        cmds = EC.block_commands(blocks, cid)
+        rows = [(e(b["type"]), f'<code>{e(b["value"])}</code>', e(b["reason"]) + (f'<br><span class="muted">{e(b["note"])}</span>' if b.get("note") else ""))
+                for b in blocks]
+        out.append(f'''<h2>{icon("settings")}Block it in the customer's tenant</h2>
+{table(["Type", "Entry", "Why"], rows)}
+<div class="card"><p><b>Microsoft 365 (Tenant Allow/Block List).</b> In the customer's tenant, either open
+<a href="https://security.microsoft.com/tenantAllowBlockList" target="_blank" rel="noreferrer">Microsoft Defender &gt; Email &amp; collaboration &gt;
+Policies &amp; rules &gt; Threat policies &gt; Tenant Allow/Block Lists</a> and add each entry on the Domains &amp; addresses, URLs
+or Files tab, or run these in Exchange Online PowerShell after <code>Connect-ExchangeOnline -UserPrincipalName admin@customer-domain</code>:</p>
+{copy_block("ec-cmds", chr(10).join(cmds), "Copy commands", nowrap=True)}
+<p><b>Sophos Email</b> (if the customer uses it): Sophos Central &gt; the customer &gt; Email Protection &gt; Settings or Policies &gt;
+Allow/Block lists, and add the sender address or domain to the block list. m365tool is read-only toward Sophos, so this is a manual step.</p>
+<p class="muted">m365tool never changes a tenant: you run these yourself. Senders on free mail services and real companies are blocked by
+address only, never by whole domain.</p></div>''')
+    # report to authorities
+    if ai.get("report_to_authorities") or verdict in ("Phishing", "Malware", "Fraud / business email compromise", "Scam"):
+        rep = EC.reports_text(r)
+        dap = drafts.get("apwg")
+        apwg_done = (f'<span class="sev okb">Draft created</span> ' + (f'<a href="{e(dap["webLink"])}" target="_blank" rel="noreferrer">open it</a>' if dap.get("webLink") else "in Drafts")) if dap else ""
+        has_orig = EC.suspect_bytes(cid) is not None
+        out.append(f'''<h2>{icon("alerts")}Report it</h2><div class="card"><ol>
+<li><b>Anti-Phishing Working Group (the FTC's recommended address).</b> Forward the phishing email, as an attachment, to <code>{APWG}</code>.
+{f'<form class="inline" method="post" action="/email-check/{cid}/draft">{hidden()}<input type="hidden" name="kind" value="apwg"><button class="btn sec" type="submit">Create Outlook draft to APWG with the email attached</button></form> {apwg_done}' if has_orig else '<span class="muted">The uploaded original is no longer kept, so forward it from Outlook.</span>'}</li>
+<li><b>FTC</b>: report it at <a href="https://reportfraud.ftc.gov/" target="_blank" rel="noreferrer">ReportFraud.ftc.gov</a> (a web form; paste the summary below).</li>
+<li><b>CISA</b>: report it at <a href="https://www.cisa.gov/report" target="_blank" rel="noreferrer">cisa.gov/report</a> (paste the same summary).</li>
+<li><b>Microsoft</b>: submit it in the customer's
+<a href="https://security.microsoft.com/reportsubmission" target="_blank" rel="noreferrer">Defender portal &gt; Submissions &gt; Emails</a> as phishing, which also trains their filter.</li></ol>
+{copy_block("ec-report", rep, "Copy summary")}</div>''')
+    # admin actions
+    if ai.get("admin_actions"):
+        out.append("<h2>Other steps for you</h2>" + table(["Step", "Where"], [(e(x["step"]), e(x["where"])) for x in ai["admin_actions"]]))
+    # sender and headers
+    au = (h.get("auth") or [{}])[0] if h.get("auth") else {}
+    sdi = r.get("sender_domain_info") or {}
+    age = sdi.get("age") or {}
+    kv = [("From", f'{e(h.get("from_name") or "")} &lt;{e(h.get("from"))}&gt;'), ("Reply-To", e(h.get("reply_to") or "—")),
+          ("Return-Path", e(h.get("return_path") or "—")), ("Subject", e(h.get("subject"))), ("Date", e(h.get("date"))),
+          ("Message-ID", f'<code>{e(h.get("message_id"))}</code>'),
+          ("Sent from", e(h.get("origin_ip") or "—") + (f' ({e(h.get("origin_country"))})' if h.get("origin_country") else "") +
+           (f', HELO {e(h.get("helo"))}' if h.get("helo") else "")),
+          ("Authentication", " · ".join(f'{m.upper()} <b>{e(au.get(m))}</b>' for m in ("spf", "dkim", "dmarc", "compauth") if au.get(m)) or "not in the headers"),
+          ("Microsoft filter", " · ".join(f"{k} {e(v)}" for k, v in (("SCL", h.get("scl")), ("BCL", h.get("bcl")),
+                                                                     ("CAT", h["forefront"].get("CAT")), ("SFV", h["forefront"].get("SFV"))) if v) or "—")]
+    if sdi.get("domain"):
+        kv.append(("Sender domain", f'<b>{e(sdi["domain"])}</b>' + (" (free mail provider)" if sdi.get("freemail") else
+                  (f' · registered {e(age.get("registered"))} ({e(age.get("days"))} days ago)' if age else " · registration date not found") +
+                  (f' · DMARC policy <b>{e(sdi.get("dmarc_policy"))}</b>' if sdi.get("dmarc_policy") else " · no DMARC record") +
+                  (" · receives mail" if sdi.get("mx") else " · no MX (cannot receive mail)") +
+                  (f' · VirusTotal: <a href="{e(sdi["vt"]["link"])}" rel="noreferrer">{e(sdi["vt"]["text"])}</a>' if (sdi.get("vt") or {}).get("link") else ""))))
+    if r.get("trace") and T:
+        kv.append(("In the mail log", f'{r["trace"]["rows"]} record(s) for {r["trace"]["recipients"]} recipient(s) in this tenant: '
+                   f'{a(url(T + "/message", mid=r["trace"]["message_id"]), "open the message history (who got it, Sophos, where it is now)")}'))
+    out.append(f'<h2>Sender and headers</h2>{table(["", ""], [(f"<b>{k}</b>", v) for k, v in kv])}'
+               f'<div class="card"><b>Header findings</b><br>{sev_list(h["flags"])}</div>')
+    # links
+    lrows = [(e(l["shown"] or "") + f'<br><span class="muted">{e(l["where"])}</span>', ec_link_cell(l), sev_list(l["flags"]), ec_lookup_cell(l))
+             for l in r["links"]]
+    out.append(f'<h2>Links ({len(r["links"])})</h2><p class="muted">Shown as text only, never clickable here.</p>' +
+               table(["Shown as", "Really goes to", "Findings", "Lookups"], lrows, "No links in this email."))
+    # attachments
+    arows = []
+    for at in r["attachments"]:
+        cl = at.get("clamav") or {}
+        av = (f'<span class="sev {"Critical" if cl.get("status") == "infected" else "okb" if cl.get("status") == "clean" else "Info"}">'
+              f'ClamAV {e(cl.get("status", "?"))}</span> {e(cl.get("detail", "") if cl.get("status") != "clean" else "")}')
+        if at.get("vt"):
+            av += f'<br>VirusTotal: ' + (f'<a href="{e(at["vt"]["link"])}" rel="noreferrer">{e(at["vt"]["text"])}</a>' if at["vt"].get("link") else e(at["vt"]["text"]))
+        extra = ""
+        if at.get("macros"):
+            extra += "<br><b>Macros:</b> " + e("; ".join(f"{k}: {len(v)}" for k, v in at["macros"].items()))
+        if at.get("archive"):
+            extra += "<br><b>Inside:</b> " + e(", ".join(x["name"] + (" (locked)" if x["encrypted"] else "") for x in at["archive"][:15]))
+        if at.get("notes"):
+            extra += "<br><span class=\"muted\">" + e(" ".join(at["notes"])) + "</span>"
+        arows.append((f'<b>{e(at["name"])}</b>' + (" <span class=\"muted\">(inline)</span>" if at.get("inline") else ""),
+                      e(at.get("type") or at.get("mime")) + f'<br><span class="muted">{at["size"]:,} bytes</span>',
+                      f'<code class="hash">{e(at["sha256"])}</code>', av, sev_list(at["flags"]) + extra))
+    out.append(f'<h2>Attachments ({len(r["attachments"])})</h2>' +
+               table(["Name", "Real type", "SHA-256", "Scanners", "Findings"], arows, "No attachments."))
+    wc = r.get("clamav_whole") or {}
+    out.append(f'<p class="muted">Whole file: ClamAV {e(wc.get("status"))} {e(wc.get("detail") if wc.get("status") != "clean" else "")}'
+               f' · {e(r.get("clamav_version") or "")}</p>')
+    # text and raw headers
+    hn = r.get("html_notes") or {}
+    if hn:
+        out.append(f'<p class="muted">HTML: {hn.get("forms") and len(hn["forms"]) or 0} form(s), {hn.get("scripts", 0)} script(s), '
+                   f'{hn.get("iframes", 0)} frame(s), {hn.get("remote_images", 0)} remote image(s) (tracking or content).</p>')
+    out.append(f'<details class="card"><summary><b>Message text</b> (as plain text, never rendered)</summary><pre>{e((r.get("text") or "")[:30000])}</pre></details>')
+    out.append('<details class="card"><summary><b>All headers</b></summary><pre>' +
+               e("\n".join(f"{k}: {v}" for k, v in r["raw_headers"])[:60000]) + '</pre></details>')
+    if wr and wr.get("text"):
+        out.append(f'<details class="card"><summary><b>The customer\'s note</b> (the email they forwarded it with)</summary><pre>{e(wr["text"])}</pre></details>')
+    # footer
+    L = r.get("lookups") or {}
+    used = ", ".join(k for k, v in (L.get("services") or {}).items() if v)
+    foot = [f'Checked {e(when(d["created"]))} UTC · file {e(d["filename"])} ({d["size"]:,} bytes)',
+            f'Lookups: {e(used)}' + (f' · VirusTotal requests: {L.get("vt_used")}' if L.get("vt_used") else ""),
+            (f'AI: {e(r.get("ai_model"))}, ${r.get("ai_cost") or 0:.3f} · {a(f"/email-check/{cid}/ai-sent", "exactly what was sent to the AI")} '
+             f'(the customer\'s names, addresses and domain were replaced before sending)') if r.get("ai") else "AI: not used"]
+    if r.get("errors"):
+        foot.append("Problems: " + e("; ".join(r["errors"][:6])))
+    out.append('<div class="card muted">' + "<br>".join(foot) + "</div>" + ec_rerun_form(d, r))
+    return page(h.get("subject") or f"Check {cid}", crumbs, "".join(out))
+
+
+def ec_rerun_form(d, r):
+    wr = (r or {}).get("wrapper")
+    opt = ""
+    if wr or d.get("mode") == "outer":
+        opt = (f'<label class="radio"><input type="radio" name="mode" value="auto" {"checked" if d.get("mode") != "outer" else ""}>Check the attached email (normal)</label>'
+               f'<label class="radio"><input type="radio" name="mode" value="outer" {"checked" if d.get("mode") == "outer" else ""}>Check the outer email instead</label>')
+    return (f'<form class="set" method="post" action="/email-check/{d["id"]}/rerun">{hidden()}<fieldset><legend>{icon("verdict")}Check again</legend>'
+            f'{opt}<label for="rrt">Reply to</label><input id="rrt" name="reply_to" type="text" value="{e(d.get("reply_to") or "")}" autocomplete="off">'
+            f'</fieldset><button class="btn sec" type="submit">Run the check again</button></form>')
+
+
+def p_ec_sent(cid):
+    if not q1("SELECT 1 FROM sqlite_master WHERE name='email_checks'"):
+        return None
+    s = q1("SELECT ai_sent FROM email_checks WHERE id=?", cid)
+    if s is None:
+        return None
+    return page(f"Sent to the AI for check {cid}", [("/", "All tenants"), ("/email-check", "Email check"),
+                                                    (f"/email-check/{cid}", f"Check {cid}"), (None, "Sent to the AI")],
+                f"<p class=\"muted\">This is the exact text sent to the Claude API. user-N, domain-N, org-N, Recipient N and private-ip-N "
+                f"stand for the customer's details, which never left the VM.</p><pre>{e(s)}</pre>")
+
+
+def ec_reply_eml(cid):
+    import email.message
+    d = EC.load(cid)
+    ce = (d or {}).get("result", {}).get("customer_email") if d and d.get("result") else None
+    if not ce:
+        return None
+    m = email.message.EmailMessage()
+    if ce.get("to"):
+        m["To"] = ce["to"]
+    m["Subject"] = ce["subject"]
+    m["X-Unsent"] = "1"              # Outlook opens it as a new, editable message
+    m.set_content(ce["body"])
+    return bytes(m)
+
+
+def ec_action(cid, what, f):
+    d = EC.load(cid)
+    base = f"/email-check/{cid}"
+    if not d:
+        return note(False, "No such check.", "/email-check")
+    if what == "rerun":
+        rt = (f.get("reply_to") or "").strip()
+        if rt and not EMAIL_RX.match(rt):
+            return note(False, "Reply to is not an email address.", base)
+        mode = "outer" if f.get("mode") == "outer" else "auto"
+        job(("ec", cid), lambda: EC.run(cid, rt, mode), fresh=True)
+        time_ = 0
+        while time_ < 20 and (EC.load(cid) or {}).get("status") != "running":
+            _time.sleep(0.05)
+            time_ += 1
+        return base
+    if d["status"] != "done":
+        return note(False, "Wait for the check to finish first.", base)
+    r = d["result"]
+    c = ST.load()
+    drafts = d.get("drafts") or {}
+    try:
+        if f.get("kind") == "reply":
+            to = [x.strip() for x in re.split(r"[,;]", f.get("to") or "") if x.strip()]
+            if not to or not all(EMAIL_RX.match(x) for x in to):
+                return note(False, "Enter the customer's email address in To.", base)
+            res = mailsend.create_draft(c, (f.get("subject") or "").strip()[:250], (f.get("body") or "").replace("\r\n", "\n"), to,
+                                        reply_to_message_id=r.get("wrapper_message_id") or None)
+            drafts["reply"] = {**res, "created": iso(utcnow())}
+            EC.save_drafts(cid, drafts)
+            return note(True, "Draft created in Outlook" + (", as a reply in the customer's conversation" if res["as_reply"] else "") +
+                        ". Open your Drafts folder to review and send it.", base)
+        if f.get("kind") == "apwg":
+            sus = EC.suspect_bytes(cid)
+            if not sus:
+                return note(False, "The original is no longer stored; forward it from Outlook instead.", base)
+            data, name = sus
+            h = r["headers_analysis"]
+            body = ("Phishing email received by a small-business client of our managed IT service, forwarded for your records.\n"
+                    "The original message is attached unchanged.\n\n" + EC.reports_text(r))
+            ctype = "application/vnd.ms-outlook" if name.endswith(".msg") else "message/rfc822"
+            res = mailsend.create_draft(c, f"Phishing: {h.get('subject') or '(no subject)'}"[:250], body, [APWG], [(name, ctype, data)])
+            drafts["apwg"] = {**res, "created": iso(utcnow())}
+            EC.save_drafts(cid, drafts)
+            msg = "Draft to APWG created with the phishing email attached. Review and send it from Outlook."
+            if len(data) > 3_000_000:
+                msg = "Draft to APWG created, but the email is over 3 MB so it was not attached: attach it in Outlook before sending."
+            return note(True, msg, base)
+    except Exception as ex:
+        return note(False, str(ex), base)
+    return note(False, "Unknown action.", base)
+
+
+def ec_settings(c):
+    st = mailsend.status()
+    sig = (c.get("EMAILCHECK_SIGNATURE") or "").replace("\\n", "\n")
+
+    def key(k, label, hint):
+        ph = "saved; leave blank to keep it" if c.get(k) else ""
+        return (f'<label for="{k}">{e(label)} <span class="hint">{e(hint)}</span></label>'
+                f'<input id="{k}" name="{k}" type="password" value="" placeholder="{e(ph)}" autocomplete="off">'
+                f'<label class="radio"><input type="checkbox" name="{k}_CLEAR" value="1">Remove the saved key</label>')
+    return f'''<h2 id="emailcheck">Email check</h2><p class="muted">Keys for the lookups used by {a("/email-check", "Email check")}.
+Each is optional: without one, that lookup is skipped. Only the file's SHA-256, link addresses and domain names are sent to
+these services; m365tool never uploads a file or submits a link for scanning.</p>
+<form class="set" method="post" action="/settings/emailcheck">{hidden()}
+<fieldset><legend>{icon("verdict")}Lookup services</legend>
+{key("VT_API_KEY", "VirusTotal API key", "free key: 4 lookups a minute, 500 a day")}
+{key("GSB_API_KEY", "Google Safe Browsing API key", "free; Google limits the free API to non-commercial use, so plan for Web Risk later")}
+{key("URLSCAN_API_KEY", "urlscan.io API key", "optional: search works without one, at a lower rate")}
+</fieldset>
+<fieldset><legend>{icon("email")}Customer emails</legend>
+<label for="EMAILCHECK_SIGNATURE">Signature <span class="hint">added to every reply draft</span></label>
+<textarea id="EMAILCHECK_SIGNATURE" name="EMAILCHECK_SIGNATURE" rows="4">{e(sig)}</textarea>
+<label for="EMAILCHECK_KEEP_DAYS">Keep uploaded emails for (days) <span class="hint">results stay; the original file is deleted after this</span></label>
+<input id="EMAILCHECK_KEEP_DAYS" name="EMAILCHECK_KEEP_DAYS" type="text" value="{e(c.get("EMAILCHECK_KEEP_DAYS") or "30")}">
+<p class="muted">Outlook drafts are created in the mailbox connected above ({e(st.get("account") or "none connected")}).</p>
+</fieldset><button class="btn" type="submit">Save</button></form>
+<details class="card"><summary><b>Getting the keys, and allowing Outlook drafts (once)</b></summary><ol>
+<li><b>VirusTotal</b>: sign up at virustotal.com, then your profile menu &gt; API key. Copy it into the field above.</li>
+<li><b>Google Safe Browsing</b>: in Google Cloud console create a project, enable the "Safe Browsing API", then APIs &amp; Services &gt;
+Credentials &gt; Create credentials &gt; API key. Restrict the key to the Safe Browsing API.</li>
+<li><b>urlscan.io</b> (optional): sign up, then Settings &amp; API &gt; API keys.</li>
+<li><b>Outlook drafts</b>: Entra admin center &gt; App registrations &gt; <b>m365tool mail</b> &gt; API permissions &gt; Add a permission &gt;
+Microsoft Graph &gt; <b>Delegated</b> &gt; <code>Mail.ReadWrite</code> &gt; Add, then <b>Grant admin consent</b>. Do not add it to the read-only app.</li></ol></details>'''
+
+
+def save_ec_settings(f):
+    up, clear = {}, []
+    for k in ("VT_API_KEY", "GSB_API_KEY", "URLSCAN_API_KEY"):
+        v = (f.get(k) or "").strip()
+        if v and not re.fullmatch(r"[A-Za-z0-9_\-.]{16,200}", v):
+            return False, f"That {ST.FIELDS[[x[0] for x in ST.FIELDS].index(k)][1]} does not look like a key."
+        up[k] = v
+        if f.get(k + "_CLEAR") == "1":
+            clear.append(k)
+    days = (f.get("EMAILCHECK_KEEP_DAYS") or "30").strip()
+    if not days.isdigit() or not 1 <= int(days) <= 365:
+        return False, "Keep uploaded emails for: a number of days from 1 to 365."
+    up["EMAILCHECK_KEEP_DAYS"] = days
+    up["EMAILCHECK_SIGNATURE"] = (f.get("EMAILCHECK_SIGNATURE") or "").replace("\r\n", "\n").strip().replace("\n", "\\n")[:1000]
+    ST.save(up, clear=clear)
+    return True, "Email check settings saved."
+
+
+def ec_upload(handler, n):
+    """POST /email-check/upload: raw file bytes from the drop box. Returns JSON."""
+    if not hmac.compare_digest(handler.headers.get("X-CSRF") or "", csrf()):
+        return 403, {"error": "The page was out of date (the dashboard restarted). Reload it and try again."}
+    if n <= 0 or n > EC.MAX_UPLOAD:
+        return 413, {"error": f"Too big: the limit is {EC.MAX_UPLOAD // 1048576} MB." if n > 0 else "Nothing was uploaded."}
+    raw = handler.rfile.read(n)
+    name = urllib.parse.unquote(handler.headers.get("X-Filename") or "upload")[:200]
+    name = re.sub(r"[\x00-\x1f/\\]", "_", name) or "upload"
+    rt = (handler.headers.get("X-Reply-To") or "").strip()
+    if rt and not EMAIL_RX.match(rt):
+        return 400, {"error": "Reply to is not an email address."}
+    try:
+        EC.prune()
+    except Exception:
+        pass
+    cid = EC.new_check(raw, name, rt)
+    job(("ec", cid), lambda: EC.run(cid))
+    return 200, {"id": cid}
+
+
 # ---------------------------------------------------------------- routing
 TID = r"([0-9a-f-]{36})"
 ROUTES = [
@@ -1887,6 +2382,9 @@ ROUTES = [
     (r"/reports", lambda m, p: p_fleet_reports(p)),
     (r"/mail-threats", lambda m, p: p_mail_threats(None, p)),
     (r"/settings", lambda m, p: p_settings(p)),
+    (r"/email-check", lambda m, p: p_email_check(p)),
+    (r"/email-check/([0-9]{1,9})", lambda m, p: p_ec_one(int(m[1]), p)),
+    (r"/email-check/([0-9]{1,9})/ai-sent", lambda m, p: p_ec_sent(int(m[1]))),
     (rf"/t/{TID}/mail-threats", lambda m, p: p_mail_threats(m[1], p)),
     (rf"/t/{TID}/mail-threat/([0-9]{{1,9}})", lambda m, p: p_mail_threat(m[1], m[2])),
     (rf"/t/{TID}", lambda m, p: p_tenant(m[1])),
@@ -1970,6 +2468,15 @@ class Handler(BaseHTTPRequestHandler):
         same = (origin and urllib.parse.urlsplit(origin).netloc.lower() in ALLOWED) or \
             (not origin and ref and urllib.parse.urlsplit(ref).netloc.lower() in ALLOWED)
         n = int(self.headers.get("Content-Length") or 0)
+        if u.path == "/email-check/upload":
+            if not same or not (self.headers.get("Content-Type") or "").startswith("application/octet-stream"):
+                return self.send(403, json.dumps({"error": "Refused: uploads only from the dashboard's own page."}), "application/json; charset=utf-8")
+            try:
+                code, j = ec_upload(self, n)
+            except Exception as ex:
+                self.log_error("error on upload: %r", ex)
+                code, j = 500, {"error": f"Upload failed: {ex}"}
+            return self.send(code, json.dumps(j), "application/json; charset=utf-8")
         if not same or n > 20000 or not (self.headers.get("Content-Type") or "").startswith("application/x-www-form-urlencoded"):
             return self.send(403, "Refused: settings can only be changed from the dashboard's own pages.", "text/plain; charset=utf-8")
         f = {k: v[0] for k, v in urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"), keep_blank_values=True).items()}
@@ -2003,6 +2510,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(200, fh.read(), STATIC_FILES[name], cache=True)
             except OSError:
                 return self.send(404, "Not found.", "text/plain; charset=utf-8")
+        mr = re.fullmatch(r"/email-check/(\d{1,9})/reply\.eml", u.path)
+        if mr:
+            b = ec_reply_eml(int(mr[1]))
+            if not b:
+                return self.send(404, "No reply for this check.", "text/plain; charset=utf-8")
+            return self.send(200, b, "message/rfc822", filename=f"reply-check-{mr[1]}.eml")
         if u.path == "/api/mail-threats":
             return self.send(200, json.dumps(mail_threat_summary()), "application/json; charset=utf-8")
         params = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
@@ -2011,7 +2524,7 @@ class Handler(BaseHTTPRequestHandler):
             m = rx.match(path)
             if m:
                 try:
-                    if m.lastindex and m[1] and not q1("SELECT 1 FROM tenants WHERE tenant_id=?", m[1]):
+                    if m.lastindex and m[1] and len(m[1]) == 36 and not q1("SELECT 1 FROM tenants WHERE tenant_id=?", m[1]):
                         return self.send(404, page("Not found", [("/", "All tenants")], "Unknown tenant."))
                     out = fn(m, params)
                 except Exception as ex:

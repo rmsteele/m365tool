@@ -12,6 +12,7 @@ MSP-first Microsoft 365 security monitoring: collect each tenant's audit log, si
 | `dashboard.py` | Read-only drill-down web console on 127.0.0.1:8443: all tenants → tenant → category → item → raw record |
 | `findings.py` | Posture model and rule checks, shared by the dashboard and the alert engine |
 | `alerts.py` | Alert engine: new, escalated, new-activity and resolved findings; Teams (Workflows webhook) and SMTP delivery; collector-failure hook |
+| `emailcheck.py` | Email check: a suspicious email (.eml, .msg or pasted headers + text) checked for malware, phishing and spam; report, block-list commands, reporting steps, customer reply and Outlook drafts |
 | `version.py` | Version and build number (`python3 version.py stamp` on every deploy) |
 | `icons.py`, `static/` | Icon pack: app icon, line icons for menus and tabs, PNG and .ico files, The Steele Group logo |
 | `tools/make_icons.py` | Redraws the PNG and .ico files from `icons.py` (run on a Windows PC; uses Edge) |
@@ -28,6 +29,7 @@ Standard library Python only (3.12); `openssl` is used to sign the client assert
 - **Read-only against Sophos Central.** `sophos.py` sends the sign-in, GET requests, and Sophos Email's quarantine search, which Sophos offers only as a POST and which changes nothing. `search()` allows exactly the two search paths and no other POST; release, delete, clawback and download are never sent. The credential's role is Service Principal ReadOnly.
 - **Encryption rule.** Everything we hold about a tenant sits on encrypted storage. On the dev VM that is the LUKS disk mounted at `/data` (`/srv/m365tool` is bound to it).
 - **No secrets in git.** Certificates, keys, tenant IDs, the database and raw audit data live outside this folder (`/srv/m365tool/secrets`, `config`, `state`, `raw`). `.gitignore` blocks them as a second safeguard.
+- **Suspicious email is never opened.** Email check parses and scans uploads in a child process with memory/CPU limits, shows links as text only, never renders the HTML, never visits a link, and only looks up hashes, URLs and domains (it never uploads a file or submits a scan). Drafts are only ever drafts: nothing is sent.
 - **Console navigation.** Every value links to more detail where possible, filters stack, and every page has a back arrow; Esc returns to the exact previous page.
 
 ## Alerts
@@ -42,6 +44,42 @@ Alerts at or above `ALERT_MIN_SEVERITY` (default High) go to the channels in `co
 python3 alerts.py preview   # what would be sent; sends nothing
 python3 alerts.py test      # one test message to each configured channel
 ```
+
+## Email check (`emailcheck.py`)
+
+Dashboard > Email check. Drop the email a customer forwarded (drag the attached email out of Outlook, or a saved
+.eml/.msg; up to 35 MB), or paste the Internet headers and text. When the customer forwarded it as an attachment, the
+attached email is checked and the customer becomes the reply-to (choose "Check the outer email instead" to override).
+
+Pipeline (background job, about 20-60 s; longer with a free VirusTotal key):
+
+1. Parse + static scan in a child process (`emailcheck.py _static <dir>`, 2.5 GB / 180 s CPU limits): headers, text,
+   HTML (links with their shown text, forms, scripts), attachments: real file type (`file`), double extensions,
+   VBA/XLM macros and encrypted Office files (oletools, msoffcrypto), remote templates and embedded objects in OOXML,
+   RTF objects, PDF actions and links, zip contents (locked archives, risky names, zip bombs), HTML smuggling.
+   `.msg` files are read with extract-msg. Attachments are deleted after scanning.
+2. ClamAV (`clamav-daemon`, socket `/var/run/clamav/clamd.ctl`, INSTREAM) on every attachment and the whole file.
+3. Lookups: DNS (SPF, DMARC, MX) with `dig`; domain registration date from rdap.org; VirusTotal v3 lookups of file
+   hashes, URLs and domains (`VT_API_KEY`, 4 a minute on a free key, at most 12 per check); Google Safe Browsing
+   (`GSB_API_KEY`); urlscan.io search of existing public scans (`URLSCAN_API_KEY` optional). Safe Links, Sophos
+   time-of-click, Proofpoint and simple redirect wrappers are unwrapped first.
+4. AI verdict (Claude, same `config/ai.env` as the analyst). The recipient side is pseudonymized before sending:
+   addresses and names in To/Cc/Delivered-To, the reporter, the technician's mailbox, every user and alias of a matching
+   tenant, the tenant's domains and name, private IPs. Sender, links and public IPs stay real. The exact text sent is
+   stored and linked from the report.
+5. Report page: verdict, evidence, a customer reply (editable) with "Create Outlook draft" (Graph, delegated
+   Mail.ReadWrite on the m365tool mail app; becomes a reply in the customer's thread when their forward is in the
+   connected mailbox), `.eml` download fallback, Tenant Allow/Block List commands (`New-TenantAllowBlockListItems`),
+   Sophos steps, and reporting: an APWG draft with the email attached (reportphishing@apwg.org, the address the FTC
+   recommends), ReportFraud.ftc.gov, cisa.gov/report and Defender Submissions, with a summary to paste (query strings
+   removed so the victim's address is not passed on).
+
+Free mail providers and big platforms are never proposed as whole-domain blocks. Settings > Email check holds the keys,
+the reply signature and how long uploads are kept (`EMAILCHECK_KEEP_DAYS`, default 30; results are kept). Stored under
+`state/emailcheck/<id>/` (mode 700/600) and table `email_checks`.
+
+CLI: `../venv/bin/python emailcheck.py check <file> [reply-to]`, `emailcheck.py prune`.
+Needs (installed Dec 22): `clamav clamav-daemon` (apt), `extract-msg oletools` (venv).
 
 ## Version and build number
 

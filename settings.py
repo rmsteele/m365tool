@@ -22,6 +22,11 @@ FIELDS = [
     ("DASHBOARD_BASE", "Dashboard address in alerts", "http://localhost:8443", False),
     ("SOPHOS_CLIENT_ID", "Sophos client ID", "", False),
     ("SOPHOS_CLIENT_SECRET", "Sophos client secret", "", True),
+    ("VT_API_KEY", "VirusTotal API key", "", True),
+    ("GSB_API_KEY", "Google Safe Browsing API key", "", True),
+    ("URLSCAN_API_KEY", "urlscan.io API key", "", True),
+    ("EMAILCHECK_SIGNATURE", "Signature for customer emails", "", False),   # newlines stored as \n
+    ("EMAILCHECK_KEEP_DAYS", "Keep uploaded emails for (days)", "30", False),
 ]
 DEFAULTS = {k: d for k, _, d, _ in FIELDS}
 SECRET = {k for k, _, _, s in FIELDS if s}

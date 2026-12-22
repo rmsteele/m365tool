@@ -127,15 +127,21 @@ def disconnect():
         pass
 
 
-def access_token(c):
+DRAFT_SCOPES = "offline_access https://graph.microsoft.com/Mail.ReadWrite"
+
+
+def access_token(c, scopes=SCOPES):
     s = status()
     if not s.get("refresh_token"):
         raise RuntimeError("No Microsoft 365 mailbox is connected (Settings > Email alerts).")
     authority = s.get("tenant_id") or _authority(c)
     code, j = _post(f"https://login.microsoftonline.com/{authority}/oauth2/v2.0/token",
                     {"client_id": c["OAUTH_CLIENT_ID"], "grant_type": "refresh_token", "refresh_token": s["refresh_token"],
-                     "scope": SCOPES})
+                     "scope": scopes})
     if code != 200:
+        if scopes == DRAFT_SCOPES and any(x in json.dumps(j) for x in ("AADSTS65001", "consent", "invalid_grant", "AADSTS70000")):
+            raise RuntimeError("Outlook drafts need the delegated Mail.ReadWrite permission on the m365tool mail app, with admin "
+                               "consent (see Settings > Email check). Microsoft said: " + _err(j))
         raise RuntimeError("Microsoft 365 sign-in for alert email failed, reconnect the mailbox in Settings: " + _err(j))
     if j.get("refresh_token"):
         _store(j)
@@ -151,3 +157,64 @@ def send(c, subject, body, to, high):
                     {"Authorization": f"Bearer {access_token(c)}"}, as_json=True)
     if code != 202:
         raise RuntimeError(f"Graph sendMail HTTP {code}: {_err(j)}")
+
+
+def _graph(method, path, token, data=None):
+    req = urllib.request.Request("https://graph.microsoft.com/v1.0" + path, method=method,
+                                 data=json.dumps(data).encode() if data is not None else None,
+                                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw) if raw.strip()[:1] == b"{" else {})
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            return e.code, json.loads(raw)
+        except ValueError:
+            return e.code, {"error": raw.decode(errors="replace")[:300]}
+
+
+def text_html(s):
+    import html as _h
+    return "<div style=\"font-family:Calibri,Arial,sans-serif;font-size:11pt\">" + \
+        "<br>".join(_h.escape(line) for line in s.split("\n")) + "</div>"
+
+
+def create_draft(c, subject, body, to, attachments=(), reply_to_message_id=None):
+    """Create a draft in the connected mailbox (never sends). Needs delegated Mail.ReadWrite.
+    reply_to_message_id: the Internet Message-ID of a message in that mailbox; the draft then becomes a reply to it
+    (same conversation, original quoted underneath). attachments: [(name, content_type, bytes)], 3 MB each at most.
+    Returns {"id", "webLink", "as_reply"}."""
+    tok = access_token(c, DRAFT_SCOPES)
+    draft, as_reply = None, False
+    if reply_to_message_id:
+        flt = urllib.parse.quote(f"internetMessageId eq '{reply_to_message_id}'")
+        code, j = _graph("GET", f"/me/messages?$filter={flt}&$select=id", tok)
+        if code == 200 and j.get("value"):
+            code, j = _graph("POST", f'/me/messages/{j["value"][0]["id"]}/createReply', tok, {})
+            if code == 201:
+                draft, as_reply = j, True
+                quoted = (j.get("body") or {}).get("content") or ""
+                code, j = _graph("PATCH", f'/me/messages/{draft["id"]}', tok,
+                                 {"subject": subject, "toRecipients": [{"emailAddress": {"address": a}} for a in to],
+                                  "body": {"contentType": "HTML", "content": text_html(body) + "<br>" + quoted}})
+                if code != 200:
+                    raise RuntimeError(f"Graph could not fill in the reply draft (HTTP {code}): {_err(j)}")
+                draft = j
+    if not draft:
+        code, j = _graph("POST", "/me/messages", tok,
+                         {"subject": subject, "body": {"contentType": "HTML", "content": text_html(body)},
+                          "toRecipients": [{"emailAddress": {"address": a}} for a in to if a]})
+        if code != 201:
+            raise RuntimeError(f"Graph could not create the draft (HTTP {code}): {_err(j)}")
+        draft = j
+    for name, ctype, data in attachments:
+        if len(data) > 3_000_000:
+            continue
+        code, j = _graph("POST", f'/me/messages/{draft["id"]}/attachments', tok,
+                         {"@odata.type": "#microsoft.graph.fileAttachment", "name": name, "contentType": ctype,
+                          "contentBytes": base64.b64encode(data).decode()})
+        if code != 201:
+            raise RuntimeError(f"Draft made, but attaching {name} failed (HTTP {code}): {_err(j)}")
+    return {"id": draft["id"], "webLink": draft.get("webLink"), "as_reply": as_reply}
