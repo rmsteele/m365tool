@@ -843,6 +843,10 @@ def http_json(url, headers=None, data=None, timeout=25):
             return e.code, {}
 
 
+class VTQuota(RuntimeError):
+    pass
+
+
 class VT:
     """VirusTotal v3, lookups only (GET). Free keys allow 4 requests a minute and 500 a day."""
 
@@ -861,7 +865,7 @@ class VT:
         if code == 404:
             return None
         if code == 429:
-            raise RuntimeError("VirusTotal quota reached (free key: 4 a minute, 500 a day)")
+            raise VTQuota("VirusTotal quota reached (free key: 4 a minute, 500 a day)")
         if code != 200:
             raise RuntimeError(f"VirusTotal HTTP {code}: {(j.get('error') or {}).get('message', '')[:120]}")
         return j.get("data", {}).get("attributes", {})
@@ -1472,9 +1476,11 @@ def lookups(r, c):
                     a["vt"] = VT.summary(vt.get(f"files/{a['sha256']}"), "file", a["sha256"])
                     if a["vt"].get("malicious", 0) >= 2:
                         a["flags"].insert(0, ("Critical", f"VirusTotal: {a['vt']['text']}"))
-                except Exception as ex:
+                except VTQuota as ex:
                     r["errors"].append(str(ex)[:200])
                     break
+                except Exception as ex:
+                    r["errors"].append(str(ex)[:200])
         seen = set()
         for l in sorted(r["links"], key=lambda l: -len(l["flags"])):
             u = l["final"]
@@ -1488,9 +1494,11 @@ def lookups(r, c):
                 l["vt"] = VT.summary(vt.get(f"urls/{ident}"), "url", hashlib.sha256(u.encode()).hexdigest())
                 if l["vt"].get("malicious", 0) >= 2:
                     l["flags"].insert(0, ("Critical", f"VirusTotal: {l['vt']['text']}"))
-            except Exception as ex:
+            except VTQuota as ex:
                 r["errors"].append(str(ex)[:200])
                 break
+            except Exception as ex:
+                r["errors"].append(str(ex)[:200])
         for dm in ([sd] if sd and sd not in FREEMAIL else []) + doms:
             if dm in NEVER_BLOCK or not take():
                 continue
@@ -1502,9 +1510,11 @@ def lookups(r, c):
                 for l in r["links"]:
                     if l["domain"] == dm:
                         l.setdefault("vt_domain", s)
-            except Exception as ex:
+            except VTQuota as ex:
                 r["errors"].append(str(ex)[:200])
                 break
+            except Exception as ex:
+                r["errors"].append(str(ex)[:200])
         L["vt_used"] = vt.used
 
 
