@@ -151,7 +151,7 @@ dialog.about::backdrop{background:rgba(15,23,42,.55)}
 .aboutbox{background:#fff;color:#1b2333;padding:30px;text-align:center}.aboutbox .name{display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:20px}
 .aboutbox .name svg{width:48px;height:48px}.aboutbox .name b{font-size:32px;color:var(--navy)}.aboutbox .line{display:block;width:max-content;max-width:100%;margin:0 auto 5px;font-size:13px}
 .aboutbox .desc{font-size:14px;margin-bottom:15px}.aboutbox .lic{color:var(--muted);margin-bottom:15px}
-.aboutbox img{display:block;margin:30px auto 20px;max-width:70%;height:auto}.aboutbox .btn{width:100px;justify-content:center;margin:0}
+.aboutbox img{display:block;margin:30px auto 20px;max-width:100%;height:auto}.aboutbox .btn{width:100px;justify-content:center;margin:0}
 .titlebar{display:flex;align-items:center;gap:12px}.back{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:8px;border:1px solid var(--line);background:var(--card);font-size:20px;color:var(--ink)}.back:hover{border-color:var(--accent);text-decoration:none}svg a rect:hover{opacity:.75}.pager{margin:10px 0}.pager a{margin-right:12px}
 """
 
@@ -173,14 +173,14 @@ NAV_JS = """(function(){
     if (ev.button === 0 && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) { ev.preventDefault(); goBack(); }
   });
 })();
-/* About box: opens over the current page; OK, Esc or a click outside closes it. The logo is as wide as the widest
-   line of text. */
+/* About box: opens over the current page; OK, Esc or a click outside closes it. The logo is 1.5 times as wide as the
+   widest line of text (never wider than the box); its height follows, so the shape stays the same. */
 (function(){
   var d = document.getElementById('about'), l = document.getElementById('aboutlink');
   if (!d || !d.showModal) return;
   function fit(){
     var w = 0; d.querySelectorAll('.aboutbox .line').forEach(function(x){ w = Math.max(w, x.getBoundingClientRect().width); });
-    var img = d.querySelector('img.logo'); if (img && w) img.style.maxWidth = Math.round(w) + 'px';
+    var img = d.querySelector('img.logo'); if (img && w) img.style.maxWidth = Math.round(w * 1.5) + 'px';
   }
   function open(ev){ if (ev) ev.preventDefault(); d.showModal(); fit(); document.getElementById('aboutok').focus(); }
   if (l) l.addEventListener('click', function(ev){ if (ev.button === 0 && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) open(ev); });
@@ -192,7 +192,7 @@ NAV_JS = """(function(){
   var img = document.querySelector('main .aboutbox img.logo');
   if (!img) return;
   var w = 0; document.querySelectorAll('main .aboutbox .line').forEach(function(x){ w = Math.max(w, x.getBoundingClientRect().width); });
-  if (w) img.style.maxWidth = Math.round(w) + 'px';
+  if (w) img.style.maxWidth = Math.round(w * 1.5) + 'px';
 })();
 /* Mail threat banner: flashes on every page while a suspicious rule or forward is open. "Hide for 15 min" hides it in
    this browser only; it comes back after 15 minutes, or at once when a new threat appears, until all are resolved. */
@@ -286,7 +286,7 @@ ICON_LINKS = ('<link rel="icon" type="image/svg+xml" href="/static/m365tool.svg"
 
 def about_box(dialog=False):
     """Same layout as our desktop tools' About box: icon and name, description, version, build date, license,
-    copyright, The Steele Group logo (as wide as the widest line), OK."""
+    copyright, The Steele Group logo (1.5 times the widest line), OK."""
     ok = ('<button class="btn" id="aboutok" type="button">OK</button>' if dialog else
           '<a class="btn" href="/">OK</a>')
     return (f'<div class="aboutbox"><div class="name">{icon("app", "")}<b>{e(V.PRODUCT)}</b></div>'
