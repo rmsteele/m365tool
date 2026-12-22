@@ -173,14 +173,14 @@ NAV_JS = """(function(){
     if (ev.button === 0 && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) { ev.preventDefault(); goBack(); }
   });
 })();
-/* About box: opens over the current page; OK, Esc or a click outside closes it. The logo is 1.125 times as wide as the
+/* About box: opens over the current page; OK, Esc or a click outside closes it. The logo is about 84% as wide as the
    widest line of text (never wider than the box); its height follows, so the shape stays the same. */
 (function(){
   var d = document.getElementById('about'), l = document.getElementById('aboutlink');
   if (!d || !d.showModal) return;
   function fit(){
     var w = 0; d.querySelectorAll('.aboutbox .line').forEach(function(x){ w = Math.max(w, x.getBoundingClientRect().width); });
-    var img = d.querySelector('img.logo'); if (img && w) img.style.maxWidth = Math.round(w * 1.125) + 'px';
+    var img = d.querySelector('img.logo'); if (img && w) img.style.maxWidth = Math.round(w * 0.84375) + 'px';
   }
   function open(ev){ if (ev) ev.preventDefault(); d.showModal(); fit(); document.getElementById('aboutok').focus(); }
   if (l) l.addEventListener('click', function(ev){ if (ev.button === 0 && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) open(ev); });
@@ -192,7 +192,7 @@ NAV_JS = """(function(){
   var img = document.querySelector('main .aboutbox img.logo');
   if (!img) return;
   var w = 0; document.querySelectorAll('main .aboutbox .line').forEach(function(x){ w = Math.max(w, x.getBoundingClientRect().width); });
-  if (w) img.style.maxWidth = Math.round(w * 1.125) + 'px';
+  if (w) img.style.maxWidth = Math.round(w * 0.84375) + 'px';
 })();
 /* Mail threat banner: flashes on every page while a suspicious rule or forward is open. "Hide for 15 min" hides it in
    this browser only; it comes back after 15 minutes, or at once when a new threat appears, until all are resolved. */
@@ -286,7 +286,7 @@ ICON_LINKS = ('<link rel="icon" type="image/svg+xml" href="/static/m365tool.svg"
 
 def about_box(dialog=False):
     """Same layout as our desktop tools' About box: icon and name, description, version, build date, license,
-    copyright, The Steele Group logo (1.125 times the widest line), OK."""
+    copyright, The Steele Group logo (about 84% of the widest line), OK."""
     ok = ('<button class="btn" id="aboutok" type="button">OK</button>' if dialog else
           '<a class="btn" href="/">OK</a>')
     return (f'<div class="aboutbox"><div class="name">{icon("app", "")}<b>{e(V.PRODUCT)}</b></div>'
