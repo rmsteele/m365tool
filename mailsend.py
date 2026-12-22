@@ -181,13 +181,16 @@ def text_html(s):
         "<br>".join(_h.escape(line) for line in s.split("\n")) + "</div>"
 
 
-def create_draft(c, subject, body, to, attachments=(), reply_to_message_id=None):
+def create_draft(c, subject, body, to, attachments=(), reply_to_message_id=None, signature_html="", inline=()):
     """Create a draft in the connected mailbox (never sends). Needs delegated Mail.ReadWrite.
     reply_to_message_id: the Internet Message-ID of a message in that mailbox; the draft then becomes a reply to it
     (same conversation, original quoted underneath). attachments: [(name, content_type, bytes)], 3 MB each at most.
+    signature_html: HTML added under the text (already sanitized). inline: [(name, type, bytes, content_id)] images the
+    signature shows as cid:content_id (embedded, so they display without "download pictures").
     Returns {"id", "webLink", "as_reply"}."""
     tok = access_token(c, DRAFT_SCOPES)
     draft, as_reply = None, False
+    sig = ('<div style="font-family:Calibri,Arial,sans-serif;font-size:11pt"><br>' + signature_html + "</div>") if signature_html else ""
     if reply_to_message_id:
         flt = urllib.parse.quote(f"internetMessageId eq '{reply_to_message_id}'")
         code, j = _graph("GET", f"/me/messages?$filter={flt}&$select=id", tok)
@@ -198,13 +201,13 @@ def create_draft(c, subject, body, to, attachments=(), reply_to_message_id=None)
                 quoted = (j.get("body") or {}).get("content") or ""
                 code, j = _graph("PATCH", f'/me/messages/{draft["id"]}', tok,
                                  {"subject": subject, "toRecipients": [{"emailAddress": {"address": a}} for a in to],
-                                  "body": {"contentType": "HTML", "content": text_html(body) + "<br>" + quoted}})
+                                  "body": {"contentType": "HTML", "content": text_html(body) + sig + "<br>" + quoted}})
                 if code != 200:
                     raise RuntimeError(f"Graph could not fill in the reply draft (HTTP {code}): {_err(j)}")
                 draft = j
     if not draft:
         code, j = _graph("POST", "/me/messages", tok,
-                         {"subject": subject, "body": {"contentType": "HTML", "content": text_html(body)},
+                         {"subject": subject, "body": {"contentType": "HTML", "content": text_html(body) + sig},
                           "toRecipients": [{"emailAddress": {"address": a}} for a in to if a]})
         if code != 201:
             raise RuntimeError(f"Graph could not create the draft (HTTP {code}): {_err(j)}")
@@ -217,4 +220,10 @@ def create_draft(c, subject, body, to, attachments=(), reply_to_message_id=None)
                           "contentBytes": base64.b64encode(data).decode()})
         if code != 201:
             raise RuntimeError(f"Draft made, but attaching {name} failed (HTTP {code}): {_err(j)}")
+    for name, ctype, data, cid in inline:
+        code, j = _graph("POST", f'/me/messages/{draft["id"]}/attachments', tok,
+                         {"@odata.type": "#microsoft.graph.fileAttachment", "name": name, "contentType": ctype, "isInline": True,
+                          "contentId": cid, "contentBytes": base64.b64encode(data).decode()})
+        if code != 201:
+            raise RuntimeError(f"Draft made, but the signature logo could not be embedded (HTTP {code}): {_err(j)}")
     return {"id": draft["id"], "webLink": draft.get("webLink"), "as_reply": as_reply}

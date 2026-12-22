@@ -27,6 +27,7 @@ FIELDS = [
     ("URLSCAN_API_KEY", "urlscan.io API key", "", True),
     ("EMAILCHECK_SIGNATURE", "Signature for customer emails", "", False),   # newlines stored as \n
     ("EMAILCHECK_KEEP_DAYS", "Keep uploaded emails for (days)", "30", False),
+    ("EMAILCHECK_LOGO_WIDTH", "Signature logo width (pixels)", "200", False),   # HTML signature + logo live in config/email-signature.html, config/signature-logo
 ]
 DEFAULTS = {k: d for k, _, d, _ in FIELDS}
 SECRET = {k for k, _, _, s in FIELDS if s}

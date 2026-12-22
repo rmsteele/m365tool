@@ -1575,14 +1575,182 @@ def block_commands(blocks, cid):
 def customer_email(r, c):
     ai = r.get("ai") or {}
     ce = ai.get("customer_email") or {}
-    sig = (c.get("EMAILCHECK_SIGNATURE") or "").replace("\\n", "\n").strip()
     subj = ce.get("subject") or f"Re: {r['headers_analysis'].get('subject') or 'the email you sent us'}"
     body = (ce.get("body") or "").strip()
     if not body:
         return None
-    if sig:
-        body += "\n\n" + sig
-    return {"to": r.get("reply_to") or "", "subject": subj[:250], "body": body}
+    return {"to": r.get("reply_to") or "", "subject": subj[:250], "body": body}     # signature is added when drafting
+
+
+# ================================================================ signature (plain text, or HTML with an embedded logo)
+SIG_HTML_FILE = f"{ROOT}/config/email-signature.html"
+LOGO_FILE = f"{ROOT}/config/signature-logo"
+LOGO_CID = "siglogo"
+LOGO_TYPES = {b"\x89PNG\r\n\x1a\n": "image/png", b"\xff\xd8\xff": "image/jpeg", b"GIF87a": "image/gif", b"GIF89a": "image/gif"}
+SIG_TAGS = {"a", "b", "strong", "i", "em", "u", "br", "p", "div", "span", "font", "table", "tbody", "thead", "tr", "td", "th",
+            "img", "hr", "sub", "sup", "small", "big", "center", "h1", "h2", "h3", "h4", "ul", "ol", "li", "blockquote"}
+SIG_ATTRS = {"style", "href", "src", "alt", "width", "height", "border", "cellpadding", "cellspacing", "align", "valign", "color",
+             "face", "size", "colspan", "rowspan", "title", "target"}
+SIG_DROP_CONTENT = {"script", "style", "head", "title", "xml", "object", "embed", "iframe", "form", "noscript", "svg", "math"}
+
+
+class _Sanitizer(html.parser.HTMLParser):
+    """Keeps formatting, links and images from a pasted signature (including Outlook's own .htm signature files);
+    drops scripts, styles blocks, comments, event handlers and anything that could run or fetch code."""
+
+    def __init__(self, has_logo):
+        super().__init__(convert_charrefs=False)
+        self.out, self.skip, self.has_logo, self.used_logo = [], 0, has_logo, False
+
+    def _attrs(self, tag, attrs):
+        keep = []
+        for k, v in attrs:
+            k = (k or "").lower()
+            v = v or ""
+            if k not in SIG_ATTRS or k.startswith("on"):
+                continue
+            if k == "style":
+                decl = [d.strip() for d in v.split(";") if ":" in d]
+                decl = [d for d in decl if not re.search(r"(?i)expression|url\s*\(|behavio|javascript|@import|-moz-binding|^mso-|\\", d)]
+                v = ";".join(decl)
+                if not v:
+                    continue
+            if k == "href" and not re.match(r"(?i)^(https?:|mailto:|tel:)", v.strip()):
+                continue
+            if k == "src":
+                s = v.strip()
+                if s.lower() == f"cid:{LOGO_CID}" or not re.match(r"(?i)^[a-z][a-z0-9+.-]*:", s):
+                    s = f"cid:{LOGO_CID}"            # a local file (Outlook's signature folder) becomes the uploaded logo
+                    self.used_logo = True
+                elif not re.match(r"(?i)^https://", s):
+                    return None                     # data:, http:, file: or unknown: drop the image
+                v = s
+            if k == "target":
+                v = "_blank"
+            keep.append(f' {k}="{html.escape(v, quote=True)}"')
+        if tag == "img" and not any(a.startswith(" src=") for a in keep):
+            return None
+        return "".join(keep)
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag in SIG_DROP_CONTENT:
+            self.skip += 1
+            return
+        if self.skip or tag not in SIG_TAGS:
+            return
+        a = self._attrs(tag, attrs)
+        if a is None:
+            return
+        self.out.append(f"<{tag}{a}>")
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag.lower() not in ("br", "img", "hr") and tag.lower() in SIG_TAGS and not self.skip:
+            self.out.append(f"</{tag.lower()}>")
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in SIG_DROP_CONTENT:
+            self.skip = max(0, self.skip - 1)
+            return
+        if not self.skip and tag in SIG_TAGS and tag not in ("br", "img", "hr"):
+            self.out.append(f"</{tag}>")
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.out.append(html.escape(data, quote=False))
+
+    def handle_entityref(self, name):
+        if not self.skip:
+            self.out.append(f"&{name};")
+
+    def handle_charref(self, name):
+        if not self.skip:
+            self.out.append(f"&#{name};")
+
+
+def sanitize_signature(s):
+    s = re.sub(r"(?is)<!--.*?-->|<!\[if[^\]]*\]>|<!\[endif\]>", "", s or "")
+    s = re.sub(r"(?is)^.*?<body[^>]*>", "", s) if re.search(r"(?i)<body", s) else s
+    s = re.sub(r"(?is)</body>.*$", "", s)
+    p = _Sanitizer(True)
+    p.feed(s)
+    p.close()
+    out = "".join(p.out)
+    out = re.sub(r"(?i)<(o|w|v):[^>]*>|</(o|w|v):[^>]*>", "", out)
+    out = re.sub(r"(\s*<p>\s*(&nbsp;|\s)*</p>\s*){2,}", "<p>&nbsp;</p>", out).strip()
+    return out[:60000]
+
+
+def logo():
+    """(bytes, content type) of the uploaded signature logo, or None."""
+    try:
+        data = open(LOGO_FILE, "rb").read()
+    except OSError:
+        return None
+    ctype = next((t for magic, t in LOGO_TYPES.items() if data.startswith(magic)), None)
+    return (data, ctype) if ctype else None
+
+
+def save_logo(data):
+    if len(data) > 1_000_000:
+        raise ValueError("The logo is over 1 MB; use a smaller image (about 200-400 pixels wide is plenty).")
+    if not any(data.startswith(m) for m in LOGO_TYPES):
+        raise ValueError("Use a PNG, JPG or GIF image.")
+    fd = os.open(LOGO_FILE + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.replace(LOGO_FILE + ".tmp", LOGO_FILE)
+
+
+def remove_logo():
+    try:
+        os.remove(LOGO_FILE)
+    except FileNotFoundError:
+        pass
+
+
+def signature_html_source():
+    try:
+        return open(SIG_HTML_FILE, encoding="utf-8").read()
+    except OSError:
+        return ""
+
+
+def save_signature_html(s):
+    """Stores the signature as pasted (cleaned again every time it is used, so a logo uploaded later still lands
+    where the signature puts it). Returns the cleaned version."""
+    s = (s or "").replace("\r\n", "\n").strip()[:400000]
+    clean = sanitize_signature(s) if s else ""
+    fd = os.open(SIG_HTML_FILE + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(s)
+    os.replace(SIG_HTML_FILE + ".tmp", SIG_HTML_FILE)
+    return clean
+
+
+def signature(c=None, logo_width=None):
+    """What goes under a reply: {"text", "html", "inline": [(name, type, bytes, cid)]}.
+    HTML signature if one is saved; otherwise the plain-text lines. The logo is added (embedded) when uploaded, either
+    where the HTML signature places it or under the signature."""
+    c = c or conf()
+    text = (c.get("EMAILCHECK_SIGNATURE") or "").replace("\\n", "\n").strip()
+    h = sanitize_signature(signature_html_source())
+    lg = logo()
+    width = int(logo_width or c.get("EMAILCHECK_LOGO_WIDTH") or 200)
+    if not lg:
+        h = re.sub(rf'<img[^>]*cid:{LOGO_CID}[^>]*>', "", h)          # signature places a logo that is not uploaded yet
+    if not h and text:
+        h = "<br>".join(html.escape(l) for l in text.split("\n"))
+    if lg and f"cid:{LOGO_CID}" not in h:
+        h += (f'<br><img src="cid:{LOGO_CID}" alt="logo" width="{width}" style="width:{width}px;height:auto">' if h or text else
+              f'<img src="cid:{LOGO_CID}" alt="logo" width="{width}" style="width:{width}px;height:auto">')
+    inline = [("signature-logo." + lg[1].split("/")[1].replace("jpeg", "jpg"), lg[1], lg[0], LOGO_CID)] if lg and f"cid:{LOGO_CID}" in h else []
+    if not text and h:
+        text = re.sub(r"\n{3,}", "\n\n", html.unescape(re.sub(r"(?i)<br\s*/?>|</p>|</div>|</tr>", "\n", re.sub(r"<img[^>]*>", "", h))))
+        text = re.sub(r"<[^>]+>", "", text).strip()
+    return {"text": text, "html": h, "inline": inline}
 
 
 def reports_text(r):

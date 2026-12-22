@@ -162,6 +162,8 @@ form.ecreply textarea{font:14px/1.45 Calibri,Arial,sans-serif}
 .verdict.v-Medium{border-left-color:var(--med)}.verdict.v-okb{border-left-color:var(--ok);background:#f2fbf6}.verdict .vline{display:flex;gap:10px;align-items:center}
 .verdict .vline .sev{font-size:14px;padding:3px 12px}.verdict .vhead{font-size:17px;font-weight:600;margin-top:8px;color:var(--navy)}
 code.url,code.hash{word-break:break-all;font-size:12px}.copyrow{margin-bottom:-6px}.copyrow .btn{margin-top:4px}
+.siglogo{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.siglogo img{max-height:120px;border:1px solid var(--line);border-radius:6px;padding:4px;background:#fff}
+.sigprev{margin-top:8px;padding:12px;background:#fff;border:1px solid var(--line);border-radius:6px;font:11pt Calibri,Arial,sans-serif;color:#000}
 .titlebar{display:flex;align-items:center;gap:12px}.back{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:8px;border:1px solid var(--line);background:var(--card);font-size:20px;color:var(--ink)}.back:hover{border-color:var(--accent);text-decoration:none}svg a rect:hover{opacity:.75}.pager{margin:10px 0}.pager a{margin-right:12px}
 """
 
@@ -230,6 +232,21 @@ document.querySelectorAll('[data-copy]').forEach(function(btn){
       .then(function(r){ return r.json().then(function(j){ return {ok: r.ok, j: j}; }); })
       .then(function(x){ if (x.ok && x.j.id) location.href = '/email-check/' + x.j.id; else { go.disabled = false; show(x.j.error || 'Upload failed.', true); } })
       .catch(function(err){ go.disabled = false; show('Upload failed: ' + err, true); });
+  });
+})();
+/* Signature logo upload (Settings > Email check). */
+(function(){
+  var b = document.getElementById('siglogobtn'); if (!b) return;
+  var m = document.getElementById('siglogomsg');
+  var fi = document.createElement('input'); fi.type = 'file'; fi.accept = 'image/png,image/jpeg,image/gif'; fi.hidden = true; b.after(fi);
+  b.addEventListener('click', function(){ fi.click(); });
+  fi.addEventListener('change', function(){
+    var f = fi.files[0]; if (!f) return;
+    m.textContent = 'Uploading…';
+    fetch('/settings/emailcheck/logo', {method: 'POST', body: f, headers: {'Content-Type': 'application/octet-stream', 'X-CSRF': b.getAttribute('data-csrf')}})
+      .then(function(r){ return r.json(); })
+      .then(function(j){ if (j.ok) { location.hash = 'emailcheck'; location.reload(); } else m.textContent = j.error || 'Upload failed.'; })
+      .catch(function(err){ m.textContent = 'Upload failed: ' + err; });
   });
 })();
 /* About box: opens over the current page; OK, Esc or a click outside closes it. The logo is about 84% as wide as the
@@ -1923,6 +1940,9 @@ def post_route(path, f):
         return note(*AL.test_email(AL.conf()))
     if path == "/settings/emailcheck":
         return note(*save_ec_settings(f))
+    if path == "/settings/emailcheck/logo-remove":
+        EC.remove_logo()
+        return note(True, "Logo removed.") + "#emailcheck"
     m = re.fullmatch(r"/email-check/(\d{1,9})/(draft|rerun)", path)
     if m:
         return ec_action(int(m[1]), m[2], f)
@@ -2087,7 +2107,7 @@ def p_ec_one(cid, params):
 <form class="set ecreply" method="post" action="/email-check/{cid}/draft">{hidden()}<input type="hidden" name="kind" value="reply">
 <label for="rto">To</label><input id="rto" name="to" type="text" value="{e(ce["to"])}" placeholder="customer@example.com" autocomplete="off">
 <label for="rsub">Subject</label><input id="rsub" name="subject" type="text" value="{e(ce["subject"])}">
-<label for="rbody">Message <span class="hint">edit freely; your Outlook signature is not added automatically (set one in Settings &gt; Email check)</span></label>
+<label for="rbody">Message <span class="hint">edit freely; {"your signature" + (" and logo" if EC.logo() else "") + " from Settings &gt; Email check is added under it in the draft" if (EC.signature()["html"] or EC.signature()["text"]) else "no signature is set yet (Settings &gt; Email check)"}</span></label>
 <textarea id="rbody" name="body" rows="16">{e(ce["body"])}</textarea>
 <button class="btn" type="submit">{icon("email")}Create Outlook draft</button>
 <button class="btn sec" type="button" data-copy="rbody">Copy text</button>
@@ -2241,7 +2261,15 @@ def ec_reply_eml(cid):
         m["To"] = ce["to"]
     m["Subject"] = ce["subject"]
     m["X-Unsent"] = "1"              # Outlook opens it as a new, editable message
-    m.set_content(ce["body"])
+    sig = EC.signature()
+    m.set_content(ce["body"] + ("\n\n" + sig["text"] if sig["text"] else ""))
+    if sig["html"]:
+        m.add_alternative(mailsend.text_html(ce["body"]) + '<div style="font-family:Calibri,Arial,sans-serif;font-size:11pt"><br>'
+                          + sig["html"] + "</div>", subtype="html")
+        htmlpart = m.get_payload()[1]
+        for name, ctype, data, cid in sig["inline"]:
+            mt, st = ctype.split("/")
+            htmlpart.add_related(data, maintype=mt, subtype=st, cid=f"<{cid}>", filename=name)
     return bytes(m)
 
 
@@ -2271,8 +2299,10 @@ def ec_action(cid, what, f):
             to = [x.strip() for x in re.split(r"[,;]", f.get("to") or "") if x.strip()]
             if not to or not all(EMAIL_RX.match(x) for x in to):
                 return note(False, "Enter the customer's email address in To.", base)
+            sig = EC.signature(c)
             res = mailsend.create_draft(c, (f.get("subject") or "").strip()[:250], (f.get("body") or "").replace("\r\n", "\n"), to,
-                                        reply_to_message_id=r.get("wrapper_message_id") or None)
+                                        reply_to_message_id=r.get("wrapper_message_id") or None,
+                                        signature_html=sig["html"], inline=sig["inline"])
             drafts["reply"] = {**res, "created": iso(utcnow())}
             EC.save_drafts(cid, drafts)
             return note(True, "Draft created in Outlook" + (", as a reply in the customer's conversation" if res["as_reply"] else "") +
@@ -2301,6 +2331,10 @@ def ec_action(cid, what, f):
 def ec_settings(c):
     st = mailsend.status()
     sig = (c.get("EMAILCHECK_SIGNATURE") or "").replace("\\n", "\n")
+    lg = EC.logo()
+    lw = int(c.get("EMAILCHECK_LOGO_WIDTH") or 200)
+    sg = EC.signature(c)
+    preview = sg["html"].replace(f'cid:{EC.LOGO_CID}', "/settings/emailcheck/logo-image")
 
     def key(k, label, hint):
         ph = "saved; leave blank to keep it" if c.get(k) else ""
@@ -2316,18 +2350,35 @@ these services; m365tool never uploads a file or submits a link for scanning.</p
 {key("GSB_API_KEY", "Google Safe Browsing API key", "free; Google limits the free API to non-commercial use, so plan for Web Risk later")}
 {key("URLSCAN_API_KEY", "urlscan.io API key", "optional: search works without one, at a lower rate")}
 </fieldset>
-<fieldset><legend>{icon("email")}Customer emails</legend>
-<label for="EMAILCHECK_SIGNATURE">Signature <span class="hint">added to every reply draft</span></label>
+<fieldset><legend>{icon("email")}Signature for customer replies</legend>
+<p class="muted">Added under every reply draft. Use the HTML box for a signature like the one in your Outlook (fonts, colours,
+links, your logo); the plain-text box is used for Copy text and as a fallback. Leave the HTML box empty to use the plain text.</p>
+<label for="EMAILCHECK_SIGNATURE_HTML">HTML signature <span class="hint">paste HTML, or the whole .htm file Outlook keeps for your signature (see below); scripts and anything that could run are removed, and pictures must be on an https:// address or be your uploaded logo</span></label>
+<textarea id="EMAILCHECK_SIGNATURE_HTML" name="EMAILCHECK_SIGNATURE_HTML" rows="8" spellcheck="false">{e(EC.signature_html_source())}</textarea>
+<label for="EMAILCHECK_SIGNATURE">Plain-text signature</label>
 <textarea id="EMAILCHECK_SIGNATURE" name="EMAILCHECK_SIGNATURE" rows="4">{e(sig)}</textarea>
+<label>Logo <span class="hint">PNG, JPG or GIF up to 1 MB; embedded in the email, so it shows even when pictures are blocked</span></label>
+<div class="siglogo">{'<img src="/settings/emailcheck/logo-image" alt="your logo" style="max-width:' + str(lw) + 'px">' if lg else '<span class="muted">No logo uploaded.</span>'}
+<button class="btn sec" type="button" id="siglogobtn" data-csrf="{csrf()}">{icon("download")}{"Replace logo" if lg else "Upload logo"}</button>
+{f'<button class="btn sec" type="submit" form="siglogorm">Remove logo</button>' if lg else ""}<span id="siglogomsg" class="muted"></span></div>
+<label for="EMAILCHECK_LOGO_WIDTH">Logo width in pixels <span class="hint">used when the logo is placed under the signature; an HTML signature can also place it with &lt;img src="cid:siglogo"&gt;</span></label>
+<input id="EMAILCHECK_LOGO_WIDTH" name="EMAILCHECK_LOGO_WIDTH" type="text" value="{e(str(lw))}">
 <label for="EMAILCHECK_KEEP_DAYS">Keep uploaded emails for (days) <span class="hint">results stay; the original file is deleted after this</span></label>
 <input id="EMAILCHECK_KEEP_DAYS" name="EMAILCHECK_KEEP_DAYS" type="text" value="{e(c.get("EMAILCHECK_KEEP_DAYS") or "30")}">
 <p class="muted">Outlook drafts are created in the mailbox connected above ({e(st.get("account") or "none connected")}).</p>
 </fieldset><button class="btn" type="submit">Save</button></form>
+<form id="siglogorm" class="inline" method="post" action="/settings/emailcheck/logo-remove">{hidden()}</form>
+<div class="card"><b>Signature preview</b> <span class="muted">(as it will appear under a reply; pictures from web addresses are not shown here but will be in Outlook)</span>
+<div class="sigprev">{preview or '<span class="muted">No signature set.</span>'}</div></div>
 <details class="card"><summary><b>Getting the keys, and allowing Outlook drafts (once)</b></summary><ol>
 <li><b>VirusTotal</b>: sign up at virustotal.com, then your profile menu &gt; API key. Copy it into the field above.</li>
 <li><b>Google Safe Browsing</b>: in Google Cloud console create a project, enable the "Safe Browsing API", then APIs &amp; Services &gt;
 Credentials &gt; Create credentials &gt; API key. Restrict the key to the Safe Browsing API.</li>
 <li><b>urlscan.io</b> (optional): sign up, then Settings &amp; API &gt; API keys.</li>
+<li><b>Your Outlook signature</b>: in Windows, open <code>%APPDATA%\\Microsoft\\Signatures</code> (paste that into File Explorer's
+address bar). Open your signature's <code>.htm</code> file in Notepad, select all, copy, and paste it into the HTML box. Upload the logo
+from the folder next to it (named like <code>YourSignature_files</code>, usually <code>image001.png</code>); its place in the signature
+is kept. New Outlook keeps signatures online instead: there, type or paste the text and upload the logo.</li>
 <li><b>Outlook drafts</b>: Entra admin center &gt; App registrations &gt; <b>m365tool mail</b> &gt; API permissions &gt; Add a permission &gt;
 Microsoft Graph &gt; <b>Delegated</b> &gt; <code>Mail.ReadWrite</code> &gt; Add, then <b>Grant admin consent</b>. Do not add it to the read-only app.</li></ol></details>'''
 
@@ -2346,6 +2397,12 @@ def save_ec_settings(f):
         return False, "Keep uploaded emails for: a number of days from 1 to 365."
     up["EMAILCHECK_KEEP_DAYS"] = days
     up["EMAILCHECK_SIGNATURE"] = (f.get("EMAILCHECK_SIGNATURE") or "").replace("\r\n", "\n").strip().replace("\n", "\\n")[:1000]
+    lw = (f.get("EMAILCHECK_LOGO_WIDTH") or "200").strip()
+    if not lw.isdigit() or not 40 <= int(lw) <= 800:
+        return False, "Logo width: a number of pixels from 40 to 800."
+    up["EMAILCHECK_LOGO_WIDTH"] = lw
+    if "EMAILCHECK_SIGNATURE_HTML" in f:
+        EC.save_signature_html(f.get("EMAILCHECK_SIGNATURE_HTML") or "")
     ST.save(up, clear=clear)
     return True, "Email check settings saved."
 
@@ -2468,6 +2525,15 @@ class Handler(BaseHTTPRequestHandler):
         same = (origin and urllib.parse.urlsplit(origin).netloc.lower() in ALLOWED) or \
             (not origin and ref and urllib.parse.urlsplit(ref).netloc.lower() in ALLOWED)
         n = int(self.headers.get("Content-Length") or 0)
+        if u.path == "/settings/emailcheck/logo":
+            ok = same and hmac.compare_digest(self.headers.get("X-CSRF") or "", csrf()) and 0 < n <= 1_000_000
+            if not ok:
+                return self.send(403, json.dumps({"error": "Refused (reload the page, or the file is over 1 MB)."}), "application/json; charset=utf-8")
+            try:
+                EC.save_logo(self.rfile.read(n))
+                return self.send(200, json.dumps({"ok": True}), "application/json; charset=utf-8")
+            except ValueError as ex:
+                return self.send(400, json.dumps({"error": str(ex)}), "application/json; charset=utf-8")
         if u.path == "/email-check/upload":
             if not same or not (self.headers.get("Content-Type") or "").startswith("application/octet-stream"):
                 return self.send(403, json.dumps({"error": "Refused: uploads only from the dashboard's own page."}), "application/json; charset=utf-8")
@@ -2477,7 +2543,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.log_error("error on upload: %r", ex)
                 code, j = 500, {"error": f"Upload failed: {ex}"}
             return self.send(code, json.dumps(j), "application/json; charset=utf-8")
-        if not same or n > 20000 or not (self.headers.get("Content-Type") or "").startswith("application/x-www-form-urlencoded"):
+        if not same or n > (400000 if u.path == "/settings/emailcheck" else 20000) or not (self.headers.get("Content-Type") or "").startswith("application/x-www-form-urlencoded"):
             return self.send(403, "Refused: settings can only be changed from the dashboard's own pages.", "text/plain; charset=utf-8")
         f = {k: v[0] for k, v in urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"), keep_blank_values=True).items()}
         if not hmac.compare_digest(f.get("csrf", ""), csrf()):
@@ -2510,6 +2576,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(200, fh.read(), STATIC_FILES[name], cache=True)
             except OSError:
                 return self.send(404, "Not found.", "text/plain; charset=utf-8")
+        if u.path == "/settings/emailcheck/logo-image":
+            lg = EC.logo()
+            return self.send(200, lg[0], lg[1]) if lg else self.send(404, "No logo.", "text/plain; charset=utf-8")
         mr = re.fullmatch(r"/email-check/(\d{1,9})/reply\.eml", u.path)
         if mr:
             b = ec_reply_eml(int(mr[1]))

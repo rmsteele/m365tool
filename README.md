@@ -78,6 +78,13 @@ Free mail providers and big platforms are never proposed as whole-domain blocks.
 the reply signature and how long uploads are kept (`EMAILCHECK_KEEP_DAYS`, default 30; results are kept). Stored under
 `state/emailcheck/<id>/` (mode 700/600) and table `email_checks`.
 
+Reply signature: plain text (`EMAILCHECK_SIGNATURE`) and/or HTML (`config/email-signature.html`, stored as pasted and
+cleaned each time it is used: an allow-list of formatting tags and attributes, no scripts, event handlers, forms, data:
+or http: images, or CSS url()/expression). A logo (`config/signature-logo`, PNG/JPG/GIF up to 1 MB) is embedded as an
+inline attachment (`cid:siglogo`) in drafts and the .eml download, so it shows even when pictures are blocked; the
+local image in an Outlook `.htm` signature (`Name_files/image001.png`) becomes that logo in place, otherwise the logo
+goes under the signature at `EMAILCHECK_LOGO_WIDTH` pixels.
+
 CLI: `../venv/bin/python emailcheck.py check <file> [reply-to]`, `emailcheck.py prune`.
 Needs (installed Dec 22): `clamav clamav-daemon` (apt), `extract-msg oletools` (venv).
 
