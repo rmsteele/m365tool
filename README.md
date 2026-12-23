@@ -88,6 +88,24 @@ goes under the signature at `EMAILCHECK_LOGO_WIDTH` pixels.
 CLI: `../venv/bin/python emailcheck.py check <file> [reply-to]`, `emailcheck.py prune`.
 Needs (installed Dec 22): `clamav clamav-daemon` (apt), `extract-msg oletools` (venv).
 
+## Dashboard sign-in (`auth.py`, `users.py`)
+
+Every page needs a signed-in person; only `/login`, `/auth/*` and the icons are open. Sign-in is Microsoft
+(OpenID Connect code flow + PKCE) through the "m365tool console" app registration: single tenant, redirect
+`http://localhost:8443/auth/callback`, "Assignment required" on, no permissions beyond the default User.Read. Its
+token request is signed with `secrets/console-app.{key,crt}` (made on the VM; Entra holds only the public part).
+MFA is enforced by the tenant's Conditional Access, not by the dashboard (v2 ID tokens carry no `amr`).
+
+People are matched by tenant ID + object ID (`state/console.db`, mode 600). Roles: admin, tech, customer viewer
+(viewers come with customer onboarding). Settings pages are admin only. Sessions are server-side: the cookie
+(`m365s`, HttpOnly, Secure, SameSite=Lax) holds a random ID and only its SHA-256 is stored; 30 minutes idle,
+12 hours total; each session has its own form token. The `audit` table is append-only (triggers refuse UPDATE and
+DELETE) and records sign-ins, refusals, sign-outs, emergency links and user changes.
+
+From the VM shell, as deploy: `../venv/bin/python users.py help`. `setup CLIENT_ID`, `add EMAIL [admin|tech]`
+(object ID looked up with the read-only collector app), `list`, `remove`, `sessions`, `end-sessions [EMAIL]`,
+`emergency-link EMAIL` (one-time, 15 minutes, admins only: the way in if Microsoft sign-in is down), `audit [N]`.
+
 ## Version and build number
 
 Format `Major.Minor.Patch.Build`, the same scheme as our other tools. `Major.Minor.Patch` is set by hand in

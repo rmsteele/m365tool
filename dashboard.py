@@ -7,7 +7,7 @@ Listens on 127.0.0.1 only; reach it through an SSH tunnel.
 import collections, datetime as dt, hmac, html, json, os, re, secrets, sys, threading, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from m365lib import db, iso, parse, utcnow
-import icons as IC, version as V
+import auth as AUTH, icons as IC, version as V
 from icons import icon
 
 HOST, PORT = "127.0.0.1", 8443
@@ -144,7 +144,11 @@ background:var(--accent);color:#fff;cursor:pointer;margin:12px 8px 0 0}.btn.sec{
 .i{width:16px;height:16px;flex:none;vertical-align:-3px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 header a,nav.tabs a,.btn{display:inline-flex;align-items:center;gap:6px}header a .i{opacity:.85}legend .i{margin-right:6px}
 header a.brand{color:#fff;gap:8px}header a.brand:hover{text-decoration:none}header .ilogo{width:26px;height:26px}
-header .ver{color:#aab6cc;font-size:12px}.ico .i{width:17px;height:17px;vertical-align:-4px;color:var(--navy)}
+header .ver{color:#aab6cc;font-size:12px}header .who{color:#dbe4f5;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.linkbtn{font:inherit;background:none;border:1px solid #4a5a7d;border-radius:6px;color:#dbe4f5;padding:2px 10px;cursor:pointer}.linkbtn:hover{color:#fff;border-color:#aab6cc}
+.loginbox{max-width:440px;margin:12vh auto;padding:0 16px}.loginbox .card{padding:28px 32px;text-align:center}.loginbox .ilogo{width:64px;height:64px}
+.loginbox h1{margin:8px 0 12px}.loginbox .btn{margin:14px 0 6px}.small{font-size:12px}
+.ico .i{width:17px;height:17px;vertical-align:-4px;color:var(--navy)}
 .ico.k-sophos .i,.ico.k-quarantine .i,.ico.k-purged .i,.ico.k-deleted .i{color:var(--crit)}.ico.k-verdict .i{color:var(--teal)}
 dialog.about{border:0;border-radius:12px;padding:0;width:500px;max-width:calc(100vw - 32px);box-shadow:0 20px 60px rgba(16,24,40,.35)}
 dialog.about::backdrop{background:rgba(15,23,42,.55)}
@@ -389,9 +393,30 @@ def page(title, crumbs, body, sub="", refresh=None):
 <meta name="viewport" content="width=device-width,initial-scale=1">{f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh else ""}{ICON_LINKS}<style>{CSS}</style></head><body>
 {IC.sprite()}<header><a class="brand" href="/" title="{e(V.PRODUCT)} {e(V.display_version())}">{icon("app", "ilogo")}<b>m365tool</b></a>
 <a href="/">{icon("tenants")}All tenants</a><a href="/findings">{icon("findings")}All findings</a><a href="/mail-threats">{icon("mailthreat")}Mail threats{badge}</a><a href="/reports">{icon("reports")}Reports</a><a href="/email-check">{icon("verdict")}Email check</a><a href="/alerts">{icon("alerts")}Alerts</a><a href="/health">{icon("health")}Collector health</a><a href="/settings">{icon("settings")}Settings</a><a id="aboutlink" href="/about">{icon("about")}About</a>
-<span class="sp"></span><span class="muted">dev · tenant read-only · times UTC · Esc = back</span><a class="ver" href="/about" title="About m365tool">v{e(V.SHORT)} · Build {V.BUILD}</a></header>
+<span class="sp"></span><span class="muted">dev · tenant read-only · times UTC · Esc = back</span><a class="ver" href="/about" title="About m365tool">v{e(V.SHORT)} · Build {V.BUILD}</a>{who_box()}</header>
 {mail_banner(mts)}<div class="crumbs">{cr}</div><main><div class="titlebar">{back}<h1>{e(title)}</h1></div>
 {f'<div class="sub">{sub}</div>' if sub else ''}{body}</main><dialog id="about" class="about" aria-label="About m365tool">{about_box(True)}</dialog><script src="/static/nav.js"></script></body></html>"""
+
+
+def who_box():
+    s = getattr(LOCAL, "sess", None)
+    if not s:
+        return ""
+    return (f'<span class="who" title="{e(s["email"])} · {e(AUTH.ROLE_NAMES.get(s["role"], s["role"]))}">{icon("user")}{e(s["name"] or s["email"])}</span>'
+            f'<form class="inline" method="post" action="/logout"><input type="hidden" name="csrf" value="{e(s["csrf"])}">'
+            f'<button class="linkbtn" type="submit">Sign out</button></form>')
+
+
+def login_page(msg="", ok=False, nxt="/"):
+    ready = AUTH.ready()
+    btn = (f'<a class="btn" href="/auth/start?next={urllib.parse.quote(nxt)}">Sign in with Microsoft</a>' if ready else
+           '<p class="muted">Sign-in is not set up yet. On the VM run <code>users.py setup</code>, or use an emergency link.</p>')
+    note_html = f'<div class="msg {"ok" if ok else "bad"}">{e(msg)}</div>' if msg else ""
+    return f"""<!doctype html><html><head><meta charset="utf-8"><title>Sign in · m365tool</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">{ICON_LINKS}<style>{CSS}</style></head><body>
+{IC.sprite()}<main class="loginbox"><div class="card">{icon("app", "ilogo")}<h1>m365tool</h1>
+<p>Sign in with your Microsoft work account. Microsoft asks for MFA; m365tool never sees your password.</p>
+{note_html}{btn}<p class="muted small">Sessions end after 30 minutes without use, and after 12 hours in all.</p></div></main></body></html>"""
 
 
 def tile(k, v, s="", href=None):
@@ -1595,7 +1620,6 @@ def p_mail_threat(tid, mid):
 # and only m365tool's own config files: never the tenant)
 import alerts as AL, mailsend, settings as ST
 
-CSRF_KEY = secrets.token_bytes(32)          # new on every restart; old forms then just ask to reload
 ALLOWED = {"localhost:8443", "127.0.0.1:8443"}
 MSGS, MSG_LOCK = {}, threading.Lock()
 EMAIL_RX = re.compile(r"^[^@\s,;<>]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
@@ -1604,7 +1628,9 @@ HOST_RX = re.compile(r"^[A-Za-z0-9.-]{1,253}$|^\[?[0-9A-Fa-f:.]{2,45}\]?$")
 
 
 def csrf():
-    return hmac.new(CSRF_KEY, b"settings", "sha256").hexdigest()
+    """The signed-in session's own form token. With no session, a random value that matches nothing."""
+    s = getattr(LOCAL, "sess", None)
+    return s["csrf"] if s else secrets.token_urlsafe(32)
 
 
 def note(ok, text, base="/settings"):
@@ -2499,6 +2525,8 @@ class Handler(BaseHTTPRequestHandler):
                          "style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; "
                          "form-action 'self' https://login.microsoftonline.com")
         self.send_header("Referrer-Policy", "same-origin")
+        for c in getattr(self, "_cookies", ()):
+            self.send_header("Set-Cookie", c)
         self.end_headers()
         self.wfile.write(b)
 
@@ -2507,6 +2535,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Location", where)
         self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-store")
+        for c in getattr(self, "_cookies", ()):
+            self.send_header("Set-Cookie", c)
         self.end_headers()
 
     def host_ok(self):
@@ -2516,10 +2546,72 @@ class Handler(BaseHTTPRequestHandler):
         self.send(421, "Wrong host name. Open the dashboard at http://localhost:8443/", "text/plain; charset=utf-8")
         return False
 
-    def do_POST(self):
+    # ---------- sign-in ----------
+    def begin(self):
+        """Host check, then the session from the cookie. False when a response was already sent."""
+        LOCAL.sess, self._cookies, self._sid, self._stale = None, [], None, False
         if not self.host_ok():
+            return False
+        sid = None
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == AUTH.COOKIE:
+                sid = v
+        if sid:
+            LOCAL.sess = AUTH.lookup(sid)
+            self._sid, self._stale = (sid, False) if LOCAL.sess else (None, True)
+        return True
+
+    def set_cookie(self, sid, max_age):
+        self._cookies.append(f"{AUTH.COOKIE}={sid}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={max_age}")
+
+    def auth_get(self, u):
+        params = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+        ip = self.client_address[0]
+        nxt = AUTH.safe_next(params.get("next"))
+        if u.path == "/login":
+            if LOCAL.sess:
+                return self.redirect(nxt)
+            msg, ok = {"out": ("You are signed out.", True),
+                       "expired": ("Your session ended (30 minutes without use, or 12 hours in all). Sign in again.", False)
+                       }.get(params.get("m"), ("", False))
+            return self.send(200, login_page(msg, ok, nxt))
+        if u.path == "/auth/start":
+            return self.redirect(AUTH.start(nxt) if AUTH.ready() else "/login")
+        try:
+            if u.path == "/auth/callback":
+                user, nxt = AUTH.finish(params, ip)
+                via = "microsoft"
+            else:
+                user, nxt, via = AUTH.use_emergency(params.get("t"), ip), "/", "emergency"
+        except AUTH.Refused as ex:
+            return self.send(403, login_page(str(ex)))
+        except Exception as ex:
+            self.log_error("sign-in error: %r", ex)
+            return self.send(500, login_page("Sign-in failed on the server. Try again; if it keeps failing, check the dashboard log."))
+        if self._sid:
+            AUTH.end(self._sid, "replaced by a new sign-in")
+        self.set_cookie(AUTH.new_session(user, ip, self.headers.get("User-Agent"), via), AUTH.MAX_AGE)
+        return self.redirect(nxt)
+
+    def refuse_signed_out(self, json_reply=False):
+        if self._stale:
+            self.set_cookie("", 0)
+        if json_reply:
+            return self.send(401, json.dumps({"error": "You are signed out. Reload the page and sign in."}), "application/json; charset=utf-8")
+        return self.send(403, "You are signed out. Reload the page and sign in.", "text/plain; charset=utf-8")
+
+    def not_admin(self):
+        return self.send(403, page("Admins only", [("/", "All tenants")], "Settings are for m365tool admins."))
+
+    def do_POST(self):
+        if not self.begin():
             return
         u = urllib.parse.urlsplit(self.path)
+        if not LOCAL.sess:
+            return self.refuse_signed_out(u.path in ("/settings/emailcheck/logo", "/email-check/upload"))
+        if u.path.startswith("/settings") and LOCAL.sess["role"] != "admin":
+            return self.not_admin()
         origin = self.headers.get("Origin") or ""
         ref = self.headers.get("Referer") or ""
         same = (origin and urllib.parse.urlsplit(origin).netloc.lower() in ALLOWED) or \
@@ -2547,7 +2639,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(403, "Refused: settings can only be changed from the dashboard's own pages.", "text/plain; charset=utf-8")
         f = {k: v[0] for k, v in urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"), keep_blank_values=True).items()}
         if not hmac.compare_digest(f.get("csrf", ""), csrf()):
-            return self.redirect(note(False, "That form was out of date (the dashboard restarted). Nothing was changed; try again."))
+            return self.redirect(note(False, "That form was out of date. Nothing was changed; try again."))
+        if u.path == "/logout":
+            AUTH.end(self._sid)
+            AUTH.audit("signout", user=LOCAL.sess, ip=self.client_address[0])
+            self.set_cookie("", 0)
+            return self.redirect("/login?m=out")
         try:
             where = post_route(u.path, f)
         except Exception as ex:
@@ -2558,11 +2655,11 @@ class Handler(BaseHTTPRequestHandler):
         return self.redirect(where)
 
     def do_GET(self):
-        if not self.host_ok():
+        if not self.begin():
             return
         u = urllib.parse.urlsplit(self.path)
-        if u.path == "/settings/oauth/callback":
-            return self.redirect(oauth_callback({k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}))
+        if u.path in ("/login", "/auth/start", "/auth/callback", "/auth/emergency"):
+            return self.auth_get(u)
         if u.path == "/static/nav.js":
             return self.send(200, NAV_JS, "application/javascript; charset=utf-8")
         if u.path == "/static/m365tool.svg":
@@ -2576,6 +2673,17 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(200, fh.read(), STATIC_FILES[name], cache=True)
             except OSError:
                 return self.send(404, "Not found.", "text/plain; charset=utf-8")
+        # everything below needs a signed-in person
+        if not LOCAL.sess:
+            if u.path.startswith("/api/"):
+                return self.refuse_signed_out(True)
+            if self._stale:
+                self.set_cookie("", 0)
+            return self.redirect("/login?" + urllib.parse.urlencode({**({"m": "expired"} if self._stale else {}), "next": self.path}))
+        if u.path.startswith("/settings") and LOCAL.sess["role"] != "admin":
+            return self.not_admin()
+        if u.path == "/settings/oauth/callback":
+            return self.redirect(oauth_callback({k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}))
         if u.path == "/settings/emailcheck/logo-image":
             lg = EC.logo()
             return self.send(200, lg[0], lg[1]) if lg else self.send(404, "No logo.", "text/plain; charset=utf-8")
@@ -2608,8 +2716,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         line = fmt % args
-        if "/settings/oauth/callback" in line:          # never log the one-time sign-in code
-            line = re.sub(r"(/settings/oauth/callback)\?\S*", r"\1?(hidden)", line)
+        # never log one-time sign-in codes or emergency links
+        line = re.sub(r"(/settings/oauth/callback|/auth/callback|/auth/emergency)\?\S*", r"\1?(hidden)", line)
         sys.stdout.write("%s %s\n" % (self.address_string(), line))
         sys.stdout.flush()
 
