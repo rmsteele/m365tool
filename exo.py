@@ -60,6 +60,9 @@ def run():
     conn = db()
     rc = 0
     for t in load_tenants():
+        if not t["exchange"]:
+            log.info("tenant %s: Exchange reading is off", t["tenant_id"][:8])
+            continue
         try:
             data = inventory(conn, t)
             log.info("tenant %s: %d mailboxes, %d inbox rules (%d hidden), %d mail flow rules, %d error(s), %ss",

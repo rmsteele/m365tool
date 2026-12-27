@@ -13,6 +13,9 @@ MSP-first Microsoft 365 security monitoring: collect each tenant's audit log, si
 | `findings.py` | Posture model and rule checks, shared by the dashboard and the alert engine |
 | `alerts.py` | Alert engine: new, escalated, new-activity and resolved findings; Teams (Workflows webhook) and SMTP delivery; collector-failure hook |
 | `emailcheck.py` | Email check: a suspicious email (.eml, .msg or pasted headers + text) checked for malware, phishing and spam; report, block-list commands, reporting steps, customer reply and Outlook drafts |
+| `auth.py`, `users.py` | Microsoft sign-in, sessions, first-run setup, the user list and audit log |
+| `onboard.py` | Connect a customer tenant, read-only |
+| `tests/` | Access and onboarding tests |
 | `version.py` | Version and build number (`python3 version.py stamp` on every deploy) |
 | `icons.py`, `static/` | Icon pack: app icon, line icons for menus and tabs, PNG and .ico files, The Steele Group logo |
 | `tools/make_icons.py` | Redraws the PNG and .ico files from `icons.py` (run on a Windows PC; uses Edge) |
@@ -25,7 +28,7 @@ Standard library Python only (3.12); `openssl` is used to sign the client assert
 
 ## Rules
 
-- **Read-only against tenants.** Collection uses GET calls only. The single exception is starting audit feed subscriptions (`tools/startfeeds.py`), which changes no tenant data.
+- **Read-only against tenants.** Collection uses GET calls only. The single exception is starting audit feed subscriptions (`tools/startfeeds.py`, `onboard.start_feeds`), which changes no tenant data.
 - **Read-only against Sophos Central.** `sophos.py` sends the sign-in, GET requests, and Sophos Email's quarantine search, which Sophos offers only as a POST and which changes nothing. `search()` allows exactly the two search paths and no other POST; release, delete, clawback and download are never sent. The credential's role is Service Principal ReadOnly.
 - **Encryption rule.** Everything we hold about a tenant sits on encrypted storage. On the dev VM that is the LUKS disk mounted at `/data` (`/srv/m365tool` is bound to it).
 - **No secrets in git.** Certificates, keys, tenant IDs, the database and raw audit data live outside this folder (`/srv/m365tool/secrets`, `config`, `state`, `raw`). `.gitignore` blocks them as a second safeguard.
@@ -92,7 +95,8 @@ Needs (installed Dec 22): `clamav clamav-daemon` (apt), `extract-msg oletools` (
 
 Every page needs a signed-in person; only `/login`, `/auth/*` and the icons are open. Sign-in is Microsoft
 (OpenID Connect code flow + PKCE) through the "m365tool console" app registration: single tenant, redirect
-`http://localhost:8443/auth/callback`, "Assignment required" on, no permissions beyond the default User.Read. Its
+`http://localhost:8443/auth/callback`, "Assignment required" off (the user list below is the gate), admin consent
+granted once, no permissions beyond the default User.Read. Its
 token request is signed with `secrets/console-app.{key,crt}` (made on the VM; Entra holds only the public part).
 MFA is enforced by the tenant's Conditional Access, not by the dashboard (v2 ID tokens carry no `amr`).
 
@@ -102,9 +106,35 @@ People are matched by tenant ID + object ID (`state/console.db`, mode 600). Role
 12 hours total; each session has its own form token. The `audit` table is append-only (triggers refuse UPDATE and
 DELETE) and records sign-ins, refusals, sign-outs, emergency links and user changes.
 
+**Users page** (Settings > Users, admins): search our own directory, add as Admin or Tech, change role, end sessions,
+remove. Every change is audited. Nobody can change their own access, and the last admin cannot be removed or demoted.
+Nothing is written to Entra.
+
+**First-run setup:** while there is no admin, `/login` leads to `/setup`, which needs a one-time code that only the
+server shows (`users.py setup-code`, or the service log when the dashboard starts). It lasts 60 minutes and ten wrong
+tries void it. Whoever then signs in with Microsoft becomes the first admin and the page closes for good.
+
+**Tests:** `../venv/bin/python tests/test_access.py` (throwaway folder, fake Microsoft) covers sign-in, setup, users,
+onboarding, and that a tech or a stranger is refused on every Settings route.
+
 From the VM shell, as deploy: `../venv/bin/python users.py help`. `setup CLIENT_ID`, `add EMAIL [admin|tech]`
 (object ID looked up with the read-only collector app), `list`, `remove`, `sessions`, `end-sessions [EMAIL]`,
 `emergency-link EMAIL` (one-time, 15 minutes, admins only: the way in if Microsoft sign-in is down), `audit [N]`.
+
+## Connecting customers (`onboard.py`, Settings > Tenants)
+
+One multi-tenant app, "m365tool reader", lives in our tenant with `secrets/reader-app.{key,crt}`; `onboard.py make-cert`
+makes the pair. A customer's Global Administrator approves it from a link, then an admin clicks Check and Start.
+
+- **Read-only is checked, not assumed.** `check()` reads the permissions out of the tokens Microsoft issues and refuses
+  the tenant if there is any permission outside `APIS`/`OPTIONAL`, or an admin role on the app. An already connected
+  tenant that fails this check stops being collected. There is no option that creates apps or grants in a tenant.
+- **Nothing starts by itself.** No collection until Start, which needs a tick that the customer agreed. Exchange reading
+  and AI analysis are off until turned on per tenant; `analyst.analyze()` refuses a tenant without that choice.
+- **No Entra ID P1:** no sign-in log, last sign-in dates or MFA report. These show as unknown, never as missing MFA.
+- **First pass:** a new customer's existing findings are listed, but only Critical ones send an alert.
+- State is `config/tenants.json` (600). Disconnect stops collection and keeps the data. One key reaches every connected
+  customer, so `secrets/` must stay on the encrypted disk; move it to a key vault or HSM before hosting.
 
 ## Version and build number
 
@@ -142,9 +172,9 @@ View the console from the host through an SSH tunnel:
 ssh -N -L 8443:127.0.0.1:8443 m365tool-dev    # then open http://localhost:8443/
 ```
 
-## App registration (per tenant)
+## App registration (our own tenant)
 
-Single-tenant app, certificate credential, application permissions (all read-only): Microsoft Graph
+Customers use the shared reader app above. Our own tenant has a single-tenant app, certificate credential, application permissions (all read-only): Microsoft Graph
 `Directory.Read.All`, `AuditLog.Read.All`, `Policy.Read.All`, `Reports.Read.All`, `SecurityEvents.Read.All`;
 Office 365 Management APIs `ActivityFeed.Read`. Admin consent granted by the tenant's admin.
 

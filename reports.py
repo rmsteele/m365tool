@@ -119,7 +119,7 @@ us("by_department", "users", "Users with department", "Department and job title 
 # ---- MFA
 mf = lambda u, k: bool(u["_mfa"].get(k))
 us("mfa_not_registered", "mfa", "Active users without MFA", "Enabled, licensed members with no MFA method registered.",
-   lambda u: u.get("accountEnabled") and member(u) and u["_licensed"] and not u["_mfa_ok"])
+   lambda u: u.get("accountEnabled") and member(u) and u["_licensed"] and u["_mfa_ok"] is False)
 us("mfa_registered", "mfa", "MFA registered", "Accounts with at least one MFA method.", lambda u: u["_mfa_ok"], ("_methods",))
 us("mfa_capable", "mfa", "MFA capable", "Registered with a method allowed by policy.", lambda u: mf(u, "isMfaCapable"), ("_methods",))
 us("passwordless", "mfa", "Passwordless capable", "Can sign in without a password (FIDO2, Windows Hello, Authenticator passwordless).",
@@ -145,7 +145,7 @@ us("admins", "admins", "Users with admin roles", "Every account holding a direct
 us("global_admins", "admins", "Global Administrators", "Full control of the tenant. Keep 2-4.",
    lambda u: "Global Administrator" in u["_roles"], ("_roles",))
 us("admins_no_mfa", "admins", "Admins without MFA", "The highest-risk accounts in the tenant.",
-   lambda u: u["_roles"] and not u["_mfa_ok"], ("_roles",))
+   lambda u: u["_roles"] and u["_mfa_ok"] is False, ("_roles",))
 us("admins_licensed", "admins", "Admins with mailbox licenses", "Admin accounts that also read mail are easier to phish. Consider separate admin accounts.",
    lambda u: u["_roles"] and u["_licensed"], ("_roles",))
 us("admins_inactive", "admins", "Admins with no sign-in for 30 days", "Unused admin accounts should lose their role.",
@@ -543,7 +543,8 @@ def run(tid, rid, q, window=DEFAULT_WINDOW, limit=None, offset=0):
             row = [(u.get("displayName") or "—", link), (u.get("userPrincipalName"), link),
                    "Yes" if u.get("accountEnabled") else "No", u.get("userType") or "",
                    (", ".join(u["_skus"]), f"{T}/licenses") if u["_skus"] else "—",
-                   ("Registered", url(f"{T}/users", f="all")) if u["_mfa_ok"] else ("None", url(f"{T}/users", f="nomfa")),
+                   ("Registered", url(f"{T}/users", f="all")) if u["_mfa_ok"] else
+                   "Unknown" if u["_mfa_ok"] is None else ("None", url(f"{T}/users", f="nomfa")),
                    (u["_last"] or "Never")[:16].replace("T", " ")]
             for k in r["extra"]:
                 if k == "_roles":

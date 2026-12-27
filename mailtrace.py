@@ -55,7 +55,10 @@ def initial_domain(conn, tid):
 
 
 def tenant(tid):
-    return next(t for t in load_tenants() if t["tenant_id"] == tid)
+    t = next((t for t in load_tenants() if t["tenant_id"] == tid), None)
+    if not t:
+        raise RuntimeError("this tenant is disconnected")
+    return t
 
 
 # ------------------------------------------------------------------ PowerShell helper
@@ -68,6 +71,8 @@ class Worker:
         self.out = queue.Queue()
 
     def _start(self):
+        if not tenant(self.tid)["exchange"]:
+            raise RuntimeError("Exchange reading is not turned on for this tenant (Settings > Tenants)")
         conn = db(readonly=True)
         org = initial_domain(conn, self.tid)
         conn.close()
@@ -220,8 +225,9 @@ TOKENS = {}
 
 
 def gtoken(tid):
+    t = tenant(tid)
     if tid not in TOKENS:
-        TOKENS[tid] = Token(tenant(tid), "https://graph.microsoft.com/.default")
+        TOKENS[tid] = Token(t, "https://graph.microsoft.com/.default")
     return TOKENS[tid]
 
 

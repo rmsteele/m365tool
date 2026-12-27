@@ -8,9 +8,9 @@ People are matched by tenant ID + object ID, never by email. Sessions live in st
 cookie holds only a random 32-byte ID, and only its SHA-256 is stored. Limits: 30 minutes idle, 12 hours total.
 Every sign-in, refused sign-in, sign-out and emergency link is written to the audit table.
 """
-import base64, hashlib, json, os, secrets, sqlite3, subprocess, threading, time, urllib.error
+import base64, hashlib, hmac, json, os, secrets, sqlite3, subprocess, threading, time, urllib.error
 import urllib.parse, urllib.request, uuid
-from m365lib import ROOT, b64u, iso, utcnow
+from m365lib import ROOT, b64u, iso, primary_env, utcnow
 
 CONF_FILE = f"{ROOT}/config/console.env"
 DB_PATH = f"{ROOT}/state/console.db"
@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, user_id INTEGER N
 CREATE INDEX IF NOT EXISTS ses_user ON sessions(user_id);
 CREATE TABLE IF NOT EXISTS emergency (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, created REAL,
     expires REAL, used REAL);
+CREATE TABLE IF NOT EXISTS setup (code_hash TEXT PRIMARY KEY, created REAL, expires REAL, tries INTEGER NOT NULL DEFAULT 0,
+    used REAL);
 CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, at TEXT NOT NULL, user_id INTEGER, email TEXT,
     tenant_id TEXT, action TEXT NOT NULL, detail TEXT, ip TEXT);
 CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END;
@@ -36,7 +38,7 @@ CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit BEGIN SELECT
 """
 
 _local = threading.local()
-_pending, _plock = {}, threading.Lock()      # sign-ins in flight: state -> (nonce, verifier, next, created)
+_pending, _plock = {}, threading.Lock()      # sign-ins in flight: state -> (nonce, verifier, next, created, setup)
 
 
 def db():
@@ -56,13 +58,13 @@ def db():
 def conf():
     c = {}
     if os.path.exists(CONF_FILE):
-        for line in open(CONF_FILE, encoding="utf-8"):
-            if "=" in line and not line.lstrip().startswith("#"):
-                k, v = line.split("=", 1)
-                c[k.strip()] = v.strip()
+        with open(CONF_FILE, encoding="utf-8") as f:
+            for line in f:
+                if "=" in line and not line.lstrip().startswith("#"):
+                    k, v = line.split("=", 1)
+                    c[k.strip()] = v.strip()
     if not c.get("TENANT_ID"):
-        env = dict(l.strip().split("=", 1) for l in open(f"{ROOT}/config/tenant.env") if "=" in l and not l.startswith("#"))
-        c["TENANT_ID"] = env["TENANT_ID"]
+        c["TENANT_ID"] = primary_env().get("TENANT_ID", "")
     c.setdefault("CERT_KEY", f"{ROOT}/secrets/console-app.key")
     c.setdefault("CERT_CRT", f"{ROOT}/secrets/console-app.crt")
     return c
@@ -82,7 +84,7 @@ def save_conf(updates):
 
 def ready():
     c = conf()
-    return bool(c.get("CLIENT_ID")) and os.path.exists(c["CERT_KEY"])
+    return bool(c.get("CLIENT_ID") and c.get("TENANT_ID")) and os.path.exists(c["CERT_KEY"])
 
 
 def audit(action, detail="", user=None, ip=None, email=None, tenant_id=None):
@@ -99,9 +101,9 @@ def _h(s):
 
 # ---------- Microsoft sign-in ----------
 
-def start(next_path="/"):
-    """Returns the Microsoft sign-in address for a new sign-in."""
-    c = conf()
+def start(next_path="/", setup=None):
+    """Returns the Microsoft sign-in address for a new sign-in. setup: first-run only, {"conf": ..., "code_hash": ...}."""
+    c = setup["conf"] if setup else conf()
     state, nonce, verifier = secrets.token_urlsafe(24), secrets.token_urlsafe(24), b64u(secrets.token_bytes(48))
     with _plock:
         now = time.time()
@@ -109,7 +111,7 @@ def start(next_path="/"):
             del _pending[k]
         if len(_pending) > 200:
             _pending.clear()
-        _pending[state] = (nonce, verifier, safe_next(next_path), now)
+        _pending[state] = (nonce, verifier, safe_next(next_path), now, setup)
     q = {"client_id": c["CLIENT_ID"], "response_type": "code", "redirect_uri": REDIRECT_URI, "response_mode": "query",
          "scope": "openid profile email", "state": state, "nonce": nonce,
          "code_challenge": b64u(hashlib.sha256(verifier.encode()).digest()), "code_challenge_method": "S256"}
@@ -155,8 +157,8 @@ def finish(params, ip=None):
         p = _pending.pop(params.get("state", ""), None)
     if not p or time.time() - p[3] > 600:
         raise Refused("That sign-in had expired or did not start here. Start again.")
-    nonce, verifier, nxt, _ = p
-    c = conf()
+    nonce, verifier, nxt, _, setup = p
+    c = setup["conf"] if setup else conf()
     url = f"https://login.microsoftonline.com/{c['TENANT_ID']}/oauth2/v2.0/token"
     data = urllib.parse.urlencode({
         "client_id": c["CLIENT_ID"], "grant_type": "authorization_code", "code": params.get("code", ""),
@@ -185,6 +187,8 @@ def finish(params, ip=None):
     if bad:
         audit("signin.refused", f"token check failed: {', '.join(bad)}", ip=ip, email=email, tenant_id=cl.get("tid"))
         raise Refused("The sign-in could not be verified. Start again.")
+    if setup:
+        claim_first_admin(setup, cl, email, ip)
     u = db().execute("SELECT * FROM users WHERE tenant_id=? AND object_id=?", (cl["tid"], cl["oid"])).fetchone()
     if not u or u["disabled"]:
         audit("signin.refused", "not on the user list" if not u else "user disabled", ip=ip, email=email, tenant_id=cl["tid"])
@@ -241,6 +245,66 @@ def end_all(user_id=None, reason="ended by admin"):
     n = db().execute(sql, (time.time(), reason) + ((user_id,) if user_id else ())).rowcount
     db().commit()
     return n
+
+
+# ---------- first-run setup ----------
+
+SETUP_LIFE, SETUP_TRIES = 3600, 10
+
+
+def needs_setup():
+    """True until someone is an admin. The setup page exists only while this is true."""
+    return db().execute("SELECT 1 FROM users WHERE role='admin' AND disabled=0 LIMIT 1").fetchone() is None
+
+
+def new_setup_code():
+    """A one-time code, shown only on the server (service log or users.py setup-code). Voids any earlier code."""
+    if not needs_setup():
+        raise ValueError("m365tool already has an admin; setup is closed.")
+    raw = base64.b32encode(secrets.token_bytes(10)).decode()          # 80 random bits, 16 letters and digits
+    code, now = "-".join(raw[i:i + 4] for i in range(0, 16, 4)), time.time()
+    db().execute("DELETE FROM setup")
+    db().execute("INSERT INTO setup (code_hash, created, expires) VALUES (?,?,?)", (_h(raw), now, now + SETUP_LIFE))
+    db().commit()
+    return code
+
+
+def check_setup_code(code, ip=None):
+    """Returns the code's hash, or raises Refused. Ten wrong tries void the code."""
+    if not needs_setup():
+        raise Refused("Setup is closed.")
+    h = _h("".join(ch for ch in (code or "").upper() if ch.isalnum()))
+    row = db().execute("SELECT * FROM setup WHERE used IS NULL").fetchone()
+    if not row or time.time() > row["expires"] or row["tries"] >= SETUP_TRIES:
+        raise Refused("There is no setup code to use, or it has expired. Get a new one on the server.")
+    if not hmac.compare_digest(h, row["code_hash"]):
+        db().execute("UPDATE setup SET tries=tries+1 WHERE code_hash=?", (row["code_hash"],))
+        db().commit()
+        audit("setup.refused", "wrong setup code", ip=ip)
+        raise Refused("That setup code is not right.")
+    return h
+
+
+def claim_first_admin(setup, cl, email, ip):
+    """The person who signed in with a valid code becomes the first admin. One transaction, so only one can win."""
+    c = db()
+    c.execute("BEGIN IMMEDIATE")
+    try:
+        if not needs_setup():
+            raise Refused("Setup is closed: m365tool already has an admin.")
+        n = c.execute("UPDATE setup SET used=? WHERE code_hash=? AND used IS NULL AND expires>? AND tries<?",
+                      (time.time(), setup["code_hash"], time.time(), SETUP_TRIES)).rowcount
+        if n != 1:
+            raise Refused("The setup code has expired or was used. Get a new one on the server.")
+        c.execute("INSERT INTO users (tenant_id, object_id, email, name, role, scope, added, added_by) VALUES (?,?,?,?,'admin','*',?,'first-run setup') "
+                  "ON CONFLICT(tenant_id, object_id) DO UPDATE SET role='admin', disabled=0",
+                  (cl["tid"], cl["oid"], email, cl.get("name"), iso(utcnow())))
+        save_conf({"CLIENT_ID": setup["conf"]["CLIENT_ID"], "TENANT_ID": setup["conf"]["TENANT_ID"]})
+        c.commit()
+    except BaseException:
+        c.rollback()
+        raise
+    audit("setup", f"first admin {email}; sign-in app {setup['conf']['CLIENT_ID']}", ip=ip, email=email, tenant_id=cl["tid"])
 
 
 # ---------- emergency link (from the VM shell only) ----------

@@ -19,7 +19,7 @@ Config (config/ai.env on the encrypted disk):
 """
 import collections, datetime as dt, hashlib, ipaddress, json, logging, os, re, sys
 import findings as F
-from m365lib import ROOT, db, iso, load_tenants, utcnow
+from m365lib import ROOT, ai_allowed, db, iso, load_tenants, utcnow
 
 log = logging.getLogger("analyst")
 CONF_FILE = f"{ROOT}/config/ai.env"
@@ -390,6 +390,9 @@ def analyze(conn, tid, key, force=False):
     mapping = json.dumps(red.reverse_map())
     if c.get("AI_ENABLED") != "1":
         log.info("%s: AI is turned off (AI_ENABLED in %s)", key, CONF_FILE)
+        return None
+    if not ai_allowed(tid):                # a customer that has not agreed: nothing about it leaves this server
+        log.info("%s: AI is not turned on for tenant %s", key, tid[:8])
         return None
     if calls_today(conn) >= int(c.get("AI_DAILY_MAX_CALLS") or 25):
         log.warning("%s: daily AI call cap reached", key)

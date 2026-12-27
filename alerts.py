@@ -23,7 +23,7 @@ import datetime as dt, json, logging, os, smtplib, ssl, sys, urllib.error, urlli
 from email.message import EmailMessage
 import findings as F
 import mailsend, settings
-from m365lib import ROOT, db, iso, load_tenants, utcnow
+from m365lib import ROOT, customer_tenants, db, iso, load_tenants, utcnow
 
 log = logging.getLogger("alerts")
 CONF_FILE = settings.CONF_FILE
@@ -68,6 +68,8 @@ def evaluate(conn, tid, min_sev):
     current = {f["key"]: f for f in F.findings(tid)}
     old = {r["key"]: r for r in conn.execute("SELECT * FROM finding_state WHERE tenant_id=?", (tid,))}
     limit = SEV_ORDER.get(min_sev, 1)
+    if not old and tid in customer_tenants() and not conn.execute("SELECT 1 FROM alerts WHERE tenant_id=? LIMIT 1", (tid,)).fetchone():
+        limit = 0          # a customer's first pass finds everything at once: only Critical goes out, the rest is listed
     made = []
 
     def alert(kind, f, new_items=()):

@@ -9,11 +9,44 @@ RAW_DIR = f"{ROOT}/raw/audit"
 log = logging.getLogger("m365tool")
 
 
+TENANTS_FILE = f"{ROOT}/config/tenants.json"       # customers connected with the wizard (onboard.py)
+
+
+def primary_env():
+    """config/tenant.env: our own tenant, set up by hand. {} on an install that has none yet."""
+    try:
+        return dict(l.strip().split("=", 1) for l in open(ENV_FILE) if "=" in l and not l.startswith("#"))
+    except FileNotFoundError:
+        return {}
+
+
+def customer_tenants():
+    """Every tenant in tenants.json, whatever its state: {tenant_id: {...}}."""
+    try:
+        with open(TENANTS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
 def load_tenants():
-    """One tenant for now (tenant.env). Returns a list so every caller is multi-tenant already."""
-    env = dict(l.strip().split("=", 1) for l in open(ENV_FILE) if "=" in l and not l.startswith("#"))
-    return [{"tenant_id": env["TENANT_ID"], "client_id": env["CLIENT_ID"],
-             "key": env["CERT_KEY"], "crt": env["CERT_CRT"]}]
+    """Tenants to collect: our own (tenant.env), then each customer the wizard has started. "exchange" and "ai" say
+    whether Exchange is read and whether findings may go to the AI analyst; both start off for customers. "premium" is
+    Entra ID P1 or better: without it Microsoft gives no sign-in log, last sign-in dates or MFA registration report."""
+    env, out = primary_env(), []
+    if env.get("TENANT_ID") and env.get("CLIENT_ID"):
+        out.append({"tenant_id": env["TENANT_ID"], "client_id": env["CLIENT_ID"],
+                    "key": env["CERT_KEY"], "crt": env["CERT_CRT"], "exchange": True, "ai": True, "premium": True})
+    for tid, t in customer_tenants().items():
+        if t.get("state") == "active" and tid != env.get("TENANT_ID"):
+            out.append({"tenant_id": tid, "client_id": t["client_id"], "key": f"{ROOT}/secrets/reader-app.key",
+                        "crt": f"{ROOT}/secrets/reader-app.crt", "exchange": bool(t.get("exchange")), "ai": bool(t.get("ai")),
+                        "premium": bool(t.get("premium"))})
+    return out
+
+
+def ai_allowed(tid):
+    return any(t["tenant_id"] == tid and t["ai"] for t in load_tenants())
 
 
 def utcnow():

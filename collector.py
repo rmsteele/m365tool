@@ -78,6 +78,9 @@ def collect_audit(c, t, tok):
 # ---------- sign-ins (Graph) ----------
 def collect_signins(c, t, tok):
     tid = t["tenant_id"]
+    if not t["premium"]:
+        log.info("sign-ins: not available without Entra ID P1")
+        return 0
     last = c.execute("SELECT MAX(created) FROM signins WHERE tenant_id=?", (tid,)).fetchone()[0]
     since = (parse(last) - dt.timedelta(minutes=30)) if last else utcnow() - SIGNIN_BACKFILL
     url = f"{G}/auditLogs/signIns?$top=1000&$filter=" + urllib.parse.quote(f"createdDateTime ge {iso(since)}Z")
@@ -124,6 +127,12 @@ def collect_snapshot(c, t, tok):
         return 0
     failed = []
     for kind, (url, mode) in SNAPSHOTS.items():
+        if not t["premium"]:
+            url = url.replace("signInActivity,", "")
+            if kind == "mfa":
+                c.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?,?,?,?)",
+                          (tid, kind, iso(utcnow()), 0, json.dumps("not available without Entra ID P1")))
+                continue
         try:
             data = http_get(tok, url)[0] if mode == "single" else graph_all(tok, url)
             c.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?,?,?,?)",

@@ -548,7 +548,7 @@ def p_fleet(_):
             f'<span class="sev {worst or "okb"}">{e(worst or "OK")}</span>',
             a(f"/t/{tid}", t["name"] or tid),
             f"{len(act):,}",
-            a(url(f"/t/{tid}/users", f="nomfa"), f"{pct(mfa_ok, len(act))}%"),
+            a(url(f"/t/{tid}/users", f="nomfa"), f"{pct(mfa_ok, len(act))}%" if p["mfa_known"] else "unknown"),
             a(f"/t/{tid}/score", f"{pct(sc['currentScore'], sc['maxScore'])}%" if sc else "—"),
             a(f"/t/{tid}/ca", str(len([x for x in p['ca'] if x.get('state') == 'enabled']))),
             a(url(f"/t/{tid}/signins", status="fail", hours=24), f"{fails:,}"),
@@ -562,7 +562,7 @@ def p_fleet(_):
         "</div><h2>Tenants</h2>" + \
         table(["Status", "Tenant", "Users#", "MFA registered#", "Secure Score#", "CA enforced#",
                "Failed sign-ins 24h#", "Audit events 24h#", "Findings", "Last collected"], rows,
-              "No tenants yet. The collector adds a tenant after its first posture snapshot.")
+              "No tenants yet. Connect one under Settings > Tenants; it appears here after its first collection.")
     return page("All tenants", [("/", "All tenants")], body, "Every connected tenant. Click a tenant or any number to drill in.")
 
 
@@ -597,7 +597,7 @@ def p_tenant(tid):
     T = f"/t/{tid}"
     tl = '<div class="tiles">' + \
         tile("Active licensed users", f"{len(act):,}", f"{len(p['users'])} accounts in total", url(f"{T}/users", f="active")) + \
-        tile("MFA registered", f"{pct(len(act) - len(nomfa), len(act))}%", f"{len(nomfa)} without MFA", url(f"{T}/users", f="nomfa")) + \
+        tile("MFA registered", f"{pct(len(act) - len(nomfa), len(act))}%" if p["mfa_known"] else "—", f"{len(nomfa)} without MFA" if p["mfa_known"] else "needs Entra ID P1", url(f"{T}/users", f="nomfa")) + \
         tile("Admin accounts", len(admins), f"{len(user_filter(p, 'admins_nomfa'))} without MFA", url(f"{T}/users", f="admins")) + \
         tile("Secure Score", f"{pct(sc['currentScore'], sc['maxScore'])}%" if sc else "—",
              f"{sc['currentScore']:.0f} of {sc['maxScore']:.0f}" if sc else "", f"{T}/score") + \
@@ -645,6 +645,9 @@ def ai_block(tid, key):
     r = analyst.latest(con(), tid, key)
     T = f"/t/{tid}"
     prev = a(f"{T}/finding/{key}/ai-preview", "See exactly what would be sent ›")
+    if not r and not ai_allowed(tid):
+        return (f'<div class="card"><b>AI analysis</b><p class="muted">Off for this tenant, so nothing about it is sent. An admin can turn it on '
+                f'under Settings &gt; Tenants if the customer agrees.</p><p>{prev}</p></div>')
     if not r:
         if c.get("AI_ENABLED") != "1":
             return (f'<div class="card"><b>AI analysis</b><p class="muted">Not switched on yet. It needs a Claude API key in '
@@ -799,7 +802,7 @@ def p_users(tid, params):
                     f'({len(user_filter(p, k))})</a>' for k, v in USER_FILTERS)
     rows = [(a(f"/t/{tid}/user/{u['id']}", u.get("displayName") or u.get("userPrincipalName")),
              e(u.get("userPrincipalName")),
-             a(f"/t/{tid}/user/{u['id']}", "Yes") if u["_mfa_ok"] else
+             a(f"/t/{tid}/user/{u['id']}", "Yes") if u["_mfa_ok"] else "Unknown" if u["_mfa_ok"] is None else
              f'<a href="{e(url(f"/t/{tid}/users", f="nomfa"))}"><span class="sev High">No</span></a>',
              ", ".join(a(url(f"/t/{tid}/role", name=r), r) for r in u["_roles"]) or '<span class="muted">—</span>',
              ", ".join(a(f"/t/{tid}/license/{l['skuId']}", k) for l, k in zip(u.get("assignedLicenses", []), u["_skus"]))
@@ -826,7 +829,7 @@ def p_user(tid, uid):
           ("Department", e(u.get("department"))), ("Type", e(u.get("userType"))),
           ("State", "Enabled" if u.get("accountEnabled") else "Disabled"), ("Created", when(u.get("createdDateTime"))),
           ("Last successful sign-in", a(url(f"/t/{tid}/signins", user=upn), (u["_last"] or "never").replace("T", " ")[:19])),
-          ("MFA registered", a(url(f"/t/{tid}/users", f="active"), "Yes") if u["_mfa_ok"] else
+          ("MFA registered", a(url(f"/t/{tid}/users", f="active"), "Yes") if u["_mfa_ok"] else "Unknown" if u["_mfa_ok"] is None else
            f'<a href="{e(url(f"/t/{tid}/users", f="nomfa"))}"><span class="sev High">No</span></a>'),
           ("Methods registered", e(", ".join(m.get("methodsRegistered") or [])) or "none"),
           ("Default MFA method", e(m.get("defaultMfaMethod"))),
@@ -1057,7 +1060,7 @@ def p_roles(tid):
     rows = []
     for r in sorted(p["roles"], key=lambda r: -len(r.get("members", []))):
         mem = r.get("members", [])
-        nomfa = [m for m in mem if m["id"] in users and not users[m["id"]]["_mfa_ok"]]
+        nomfa = [m for m in mem if m["id"] in users and users[m["id"]]["_mfa_ok"] is False]
         rl = url(f"/t/{tid}/role", name=r["displayName"])
         rows.append((a(rl, r["displayName"]), a(rl, len(mem)),
                      f'<a href="{e(url(f"/t/{tid}/users", f="admins_nomfa"))}"><span class="sev High">{len(nomfa)}</span></a>' if nomfa else "0",
@@ -1078,7 +1081,7 @@ def p_role(tid, params):
         u = users.get(m["id"])
         rows.append((a(f"/t/{tid}/user/{m['id']}", m.get("displayName")) if u else e(m.get("displayName")),
                      e(m.get("userPrincipalName") or "(service principal or group)"),
-                     ("Yes" if u["_mfa_ok"] else '<span class="sev High">No</span>') if u else "—",
+                     ("Yes" if u["_mfa_ok"] else "Unknown" if u["_mfa_ok"] is None else '<span class="sev High">No</span>') if u else "—",
                      when(u["_last"]) if u else "—", e(", ".join(x for x in u["_roles"] if x != r["displayName"])) if u else ""))
     body = tabs(tid, "/roles") + f'<div class="card">{e(strip_tags(r.get("description")))}</div>' + \
         table(["Member", "Sign-in name", "MFA", "Last sign-in", "Other roles"], rows)
@@ -1719,7 +1722,7 @@ def p_settings(params):
 alerts@ is best). Microsoft shows its consent page; accept it. That is the only step a client tenant needs.</li></ol>
 <p class="muted">m365tool can then send only as that one mailbox. To stop it, click Disconnect here, or remove the app under
 Enterprise applications in that tenant.</p></details>'''
-    return page("Settings", [("/", "All tenants"), (None, "Settings")], msg + form + sophos_settings(c) + ec_settings(c) + exo_settings(),
+    return page("Settings", [("/", "All tenants"), (None, "Settings")], set_tabs("") + msg + form + sophos_settings(c) + ec_settings(c) + exo_settings(),
                 "Changes here affect m365tool only. Nothing is ever written to a tenant.")
 
 
@@ -2454,6 +2457,318 @@ def ec_upload(handler, n):
     return 200, {"id": cid}
 
 
+
+# ---------------------------------------------------------------- Settings > Users and Settings > Tenants (admins only)
+import onboard as OB, users as US
+from m365lib import ai_allowed, customer_tenants
+
+SET = "/settings"
+
+
+def set_tabs(on):
+    items = [("", "General", "settings"), ("/users", "Users", "users"), ("/tenants", "Tenants", "tenants")]
+    return '<nav class="tabs">' + "".join(
+        f'<a class="{"on" if k == on else ""}" href="{SET}{k}">{icon(i)}{e(v)}</a>' for k, v, i in items) + "</nav>"
+
+
+def btn(action, label, cls="sec", **fields):
+    """A one-button form."""
+    return (f'<form class="inline" method="post" action="{e(action)}">{hidden()}'
+            + "".join(f'<input type="hidden" name="{e(k)}" value="{e(v)}">' for k, v in fields.items())
+            + f'<button class="btn {cls}" type="submit">{e(label)}</button></form>')
+
+
+def role_select(cur="tech"):
+    return ('<select name="role" aria-label="Role">' + "".join(
+        f'<option value="{r}"{" selected" if r == cur else ""}>{AUTH.ROLE_NAMES[r]}</option>' for r in ("tech", "admin")) + "</select>")
+
+
+def p_set_users(params):
+    crumbs = [("/", "All tenants"), (SET, "Settings"), (None, "Users")]
+    me, now, find = LOCAL.sess, _time.time(), (params.get("q") or "").strip()[:100]
+    rows = []
+    people = AUTH.db().execute("SELECT u.*, (SELECT COUNT(*) FROM sessions s WHERE s.user_id=u.id AND s.ended IS NULL AND s.last_seen>? "
+                               "AND s.created>?) AS open FROM users u ORDER BY role, name", (now - AUTH.IDLE, now - AUTH.MAX_AGE)).fetchall()
+    for u in people:
+        U = f"{SET}/users/{u['id']}"
+        mine = u["id"] == me["id"]
+        acts = '<span class="muted">You</span>' if mine else (
+            f'<form class="inline" method="post" action="{U}/role">{hidden()}{role_select(u["role"])} '
+            f'<button class="btn sec" type="submit">Change role</button></form>'
+            + (btn(f"{U}/end", "End sessions") if u["open"] else "") + a(f"{U}/remove", "Remove…"))
+        who = f"/t/{u['tenant_id']}/user/{u['object_id']}"
+        rows.append((a(who, u["name"] or u["email"]) + f'<div class="muted">{e(u["email"])}</div>',
+                     e(AUTH.ROLE_NAMES.get(u["role"], u["role"])), when(u["last_signin"]) if u["last_signin"] else "never",
+                     str(u["open"]), when(u["added"]) + f'<div class="muted">by {e(u["added_by"])}</div>', acts))
+    out = shown_note(params) + set_tabs("/users") + table(["Person", "Role", "Last sign-in", "Signed in now#", "Added", ""], rows)
+    out += (f'<h2>Add someone</h2><form class="rfind" method="get" action="{SET}/users"><input type="text" name="q" value="{e(find)}" '
+            f'placeholder="Name or email address" aria-label="Name or email address" maxlength="100"><button class="btn" style="margin:0" type="submit">'
+            f'{icon("search")}Search</button></form>')
+    if find:
+        try:
+            hits, n = US.search(find)
+            have = {u["object_id"] for u in people}
+            hr = []
+            for h in hits:
+                no = "Already a user" if h["id"] in have else US.why_not(h)
+                hr.append((e(h.get("displayName")), e(h.get("userPrincipalName")), f'<span class="muted">{e(no)}</span>' if no else
+                           f'<form class="inline" method="post" action="{SET}/users/add">{hidden()}<input type="hidden" name="oid" value="{e(h["id"])}">'
+                           f'{role_select()} <button class="btn" type="submit" style="margin-top:0">Add</button></form>'))
+            out += table(["Name", "Sign-in name", ""], hr, "Nobody matches. New accounts show up within an hour; type the full email address to look now.")
+            if n > len(hits):
+                out += f'<p class="muted">{n} people match; the first {len(hits)} are shown.</p>'
+        except US.Problem as ex:
+            out += f'<div class="msg bad">{e(str(ex))}</div>'
+    out += ('<p class="muted"><b>Tech:</b> every tenant, findings, reports, Find email and Email check. <b>Admin:</b> the same, plus Settings, '
+            'users and connecting tenants. New people just open the dashboard and sign in with Microsoft.</p>')
+    log = AUTH.db().execute("SELECT * FROM audit WHERE action LIKE 'user.%' OR action LIKE 'signin%' OR action LIKE 'emergency%' OR action LIKE 'setup%' "
+                            "OR action LIKE 'sessions%' ORDER BY id DESC LIMIT 25").fetchall()
+    out += "<h2>Recent sign-ins and user changes</h2>" + table(["Time", "Who", "What", "Detail"], [
+        (when(r["at"]), e(r["email"] or "—"), e(r["action"]), e(r["detail"])) for r in log])
+    return page("Users", crumbs, out, "Who can sign in to m365tool. Nothing here changes Entra.")
+
+
+def p_set_user_remove(uid):
+    try:
+        u = US.get(int(uid))
+    except US.Problem:
+        return None
+    return page("Remove user", [("/", "All tenants"), (SET, "Settings"), (f"{SET}/users", "Users"), (None, "Remove")],
+                f'<div class="card"><p>Remove <b>{e(u["name"] or u["email"])}</b> ({e(u["email"])}) from m365tool? They are signed out at once. '
+                f'Their Microsoft account is not touched, and the audit log keeps their history.</p>'
+                + btn(f"{SET}/users/{u['id']}/remove", "Remove", "") + f'<a class="btn sec" href="{SET}/users">Cancel</a></div>')
+
+
+STATE = {"pending": ("Info", "Not started"), "active": ("okb", "Connected"), "off": ("Medium", "Disconnected")}
+
+
+def p_set_tenants(params):
+    crumbs = [("/", "All tenants"), (SET, "Settings"), (None, "Tenants")]
+    out = shown_note(params) + set_tabs("/tenants")
+    rows = []
+    own = ST_primary()
+    if own:
+        rows.append((a(f"/t/{own}", tenant_name(own)), '<span class="sev okb">Connected</span>', "Your own tenant", "On", "On", ""))
+    for tid, t in sorted(customer_tenants().items(), key=lambda x: (x[1].get("name") or x[1].get("typed") or "").lower()):
+        c, lab = STATE.get(t["state"], ("Info", t["state"]))
+        T = f"{SET}/tenants/{tid}"
+        rows.append((a(T, t.get("name") or t.get("typed") or tid), f'<span class="sev {c}">{lab}</span>', e(", ".join((t.get("domains") or [])[:3])),
+                     "On" if t.get("exchange") else "Off", "On" if t.get("ai") else "Off", a(T, "Open ›")))
+    out += table(["Tenant", "Status", "Domains", "Exchange reading", "AI analysis", ""], rows)
+    if OB.ready():
+        out += (f'<h2>Connect a customer</h2><div class="card"><form class="set" method="post" action="{SET}/tenants/add">{hidden()}'
+                f'<label for="who">Customer\'s domain or tenant ID</label><input type="text" id="who" name="who" placeholder="contoso.com" maxlength="253">'
+                f'<button class="btn" type="submit">Next</button></form><p class="muted">Nothing is collected until you check the connection and click Start. '
+                f'Have the customer\'s written agreement first: m365tool will hold their sign-in and audit logs.</p></div>')
+    out += reader_setup()
+    return page("Tenants", crumbs, out, "Every tenant m365tool reads. It reads only; it has no permission to change one.")
+
+
+def ST_primary():
+    from m365lib import primary_env
+    return primary_env().get("TENANT_ID")
+
+
+def reader_setup():
+    done = OB.ready()
+    rid = OB.reader_id()
+    cert = (f'<a href="{SET}/tenants/cert">m365tool-reader.cer</a>' if os.path.exists(OB.CRT) else
+            'the certificate (first run <code>onboard.py make-cert</code> on the server)')
+    form = (f'<form class="set" method="post" action="{SET}/tenants/app">{hidden()}<label for="cid">Application (client) ID</label>'
+            f'<input type="text" id="cid" name="cid" value="{e(rid)}" placeholder="00000000-0000-0000-0000-000000000000">'
+            f'<button class="btn{" sec" if done else ""}" type="submit">Save</button></form>')
+    steps = f"""<p>Customers approve one app, <b>m365tool reader</b>, which lives in your tenant. You make it once; after that each customer is one link.</p><ol>
+<li>Entra admin center &gt; <b>App registrations</b> &gt; <b>New registration</b>. Name: <code>m365tool reader</code>.
+Supported account types: <b>Multiple Entra ID tenants</b> (older wording: "Accounts in any organizational directory").</li>
+<li>Redirect URI: platform <b>Web</b>, then paste this and click <b>Register</b>.{copy_block("ruri", OB.REDIRECT_URI)}</li>
+<li><b>Certificates &amp; secrets</b> &gt; <b>Certificates</b> &gt; <b>Upload certificate</b>: {cert}. It is the public half; the key stays on this server.
+Do not add a client secret.</li>
+<li><b>Manifest</b> &gt; Microsoft Graph App Manifest: replace the whole <code>requiredResourceAccess</code> value (from its <code>[</code> to its
+<code>]</code>) with this, then <b>Save</b>. It is the read-only permission list below.{copy_block("rra", OB.manifest(), nowrap=True)}</li>
+<li><b>Overview</b>: copy the <b>Application (client) ID</b> into this box and Save.</li></ol>{form}
+<p class="muted">Tip: Microsoft shows customers "unverified" next to an app until its publisher is verified (free, needs a Microsoft partner ID).
+Some tenants block unverified apps for ordinary users, but a Global Administrator can still approve one.</p>"""
+    perms = table(["Permission", "API", "What it reads"], [(f"<code>{e(p)}</code>", e(api), e(OB.MEANING[p])) for api, (_, _, ps) in OB.APIS.items() for p in ps])
+    head = "Reader app (set up)" if done else "First: make the reader app (once)"
+    return (f'<h2>{head}</h2><details class="card"{"" if done else " open"}><summary><b>{"Show the setup steps" if done else "Steps, about 5 minutes"}</b></summary>{steps}</details>'
+            f'<details class="card"><summary><b>What customers approve</b></summary>{perms}<p class="muted">m365tool checks the permissions Microsoft really granted, '
+            f'and refuses to connect if the app holds any other permission or an admin role.</p></details>')
+
+
+def p_set_tenant(tid, params):
+    t = customer_tenants().get(tid)
+    if not t:
+        return None
+    T = f"{SET}/tenants/{tid}"
+    name = t.get("name") or t.get("typed") or tid
+    c, lab = STATE.get(t["state"], ("Info", t["state"]))
+    out = shown_note(params) + set_tabs("/tenants")
+    ok = '<span class="sev okb">Done</span> '
+    chk = t.get("checked")
+    if chk:
+        facts = table(["", ""], [("Name", e(name)), ("Domains", e(", ".join(t.get("domains") or []))), ("Tenant ID", f"<code>{tid}</code>"),
+                                 ("Entra ID P1", "Yes" if t.get("premium") else "No: Microsoft gives no sign-in log, last sign-in dates or MFA report for this tenant. "
+                                  "The audit log, admin roles, Conditional Access, licenses and Secure Score still work."), ("Checked", when(chk))])
+    if t["state"] == "active":
+        out += (f'<div class="card"><span class="sev okb">Connected</span> since {when(t.get("started"))} UTC. {a(f"/t/{tid}", "Open the tenant ›")} '
+                f'<span class="muted">The first data shows up within about 15 minutes of starting.</span></div>{facts if chk else ""}')
+        out += btn(f"{T}/check", "Check the connection again")
+        cmd = (f"pwsh /srv/m365tool/app/tools/exo_grant_readonly.ps1 -AppId {t['client_id']} -ServicePrincipalId {t.get('sp_id')} -Organization {t.get('initial')}")
+        out += (f'<h2>Exchange reading: {"on" if t.get("exchange") else "off"}</h2><div class="card"><p>Adds inbox rules, forwarding, mail flow rules and Find email. '
+                f'The customer\'s Exchange or Global Administrator gives the app read-only Exchange roles once.</p>'
+                + ("" if t.get("exchange") else f'<ol><li>On the server, run this. It prints a code; the customer\'s admin enters it at microsoft.com/devicelogin.{copy_block("exo", cmd)}</li>'
+                   '<li>Wait up to an hour for Exchange to apply it, then turn reading on here.</li></ol>')
+                + (btn(f"{T}/option", "Turn Exchange reading off", name="exchange", value="0") if t.get("exchange") else
+                   btn(f"{T}/option", "Turn Exchange reading on", name="exchange", value="1")) + "</div>")
+        out += (f'<h2>AI analysis: {"on" if t.get("ai") else "off"}</h2><div class="card"><p>Sends new findings to Claude for an explanation. Names, addresses, domains, IP addresses and '
+                'IDs are replaced with placeholders first. Turn it on only if your agreement with this customer allows it.</p>'
+                + (btn(f"{T}/option", "Turn AI analysis off", name="ai", value="0") if t.get("ai") else btn(f"{T}/option", "Turn AI analysis on", name="ai", value="1")) + "</div>")
+        out += (f'<h2>Disconnect</h2><details class="card"><summary><b>Stop reading this tenant</b></summary><p>Collection stops on the next run. The data already here is kept. '
+                'To end the access itself, the customer deletes <b>m365tool reader</b> under Entra &gt; Enterprise applications.</p>' + btn(f"{T}/disconnect", "Disconnect") + "</details>")
+    else:
+        link = OB.consent_url(tid)
+        out += (f'<h2>1. The customer approves</h2><div class="card">{ok if chk else ""}<p>A <b>Global Administrator of this customer</b> opens this link, signs in and clicks Accept. '
+                f'Microsoft lists exactly what the app can read.</p>{copy_block("clink", link, "Copy link")}'
+                f'<p><a class="btn sec" href="{e(link)}" rel="noreferrer">Open it here</a></p><p class="muted">Open it here if you hold their admin account. If you send the link instead, their browser '
+                'ends on a page that will not load (it points at this server); the approval still counts. Tell them to expect that.</p></div>')
+        out += (f'<h2>2. Check the connection</h2><div class="card">{ok if chk else ""}<p>Reads the tenant\'s name, tests each permission, and makes sure the app cannot change anything.</p>'
+                + btn(f"{T}/check", "Check again" if chk else "Check now", "sec" if chk else "") + "</div>" + (facts if chk else ""))
+        out += '<h2>3. Start</h2><div class="card">' + (
+            f'<p>Is <b>{e(name)}</b> the right customer? Starting turns on Microsoft\'s audit feed for m365tool and begins collecting: up to 7 days back, then every 15 minutes.</p>'
+            f'<form method="post" action="{T}/start">{hidden()}<label class="radio"><input type="checkbox" name="agree" value="1" required> {e(name)} has agreed in writing to this monitoring</label>'
+            '<button class="btn" type="submit">Start collecting</button></form>' if chk else '<p class="muted">Check the connection first.</p>') + "</div>"
+        out += '<h2>4. Optional</h2><div class="card muted">Exchange reading and AI analysis are both off at first. You can turn each on here after starting.</div>'
+        if t["state"] == "pending":
+            out += btn(f"{T}/forget", "Remove from the list")
+    return page(name, [("/", "All tenants"), (SET, "Settings"), (f"{SET}/tenants", "Tenants"), (None, name)], out,
+                f'<span class="sev {c}">{lab}</span>')
+
+
+def admin_post(path, f, ip):
+    """POST handlers for Users and Tenants. The caller has checked: signed in, admin, same site, form token."""
+    me = LOCAL.sess
+    who = {"user": me, "ip": ip}
+    base = f"{SET}/users" if path.startswith(f"{SET}/users") else f"{SET}/tenants"
+    try:
+        if path == f"{SET}/users/add":
+            u = US.add(f.get("oid", ""), f.get("role", ""), me["email"], **who)
+            return note(True, f"{u.get('displayName')} is now {AUTH.ROLE_NAMES[f['role']]}. They can sign in at the dashboard with Microsoft.", base)
+        m = re.fullmatch(rf"{SET}/users/(\d{{1,9}})/(role|remove|end)", path)
+        if m:
+            uid = int(m[1])
+            if uid == me["id"]:
+                raise US.Problem("You cannot change your own access. Ask another admin.")
+            if m[2] == "role":
+                r = US.set_role(uid, f.get("role", ""), **who)
+                return note(True, f"{r['name'] or r['email']} is now {AUTH.ROLE_NAMES[f['role']]}.", base)
+            if m[2] == "remove":
+                r, n = US.remove(uid, **who)
+                return note(True, f"{r['name'] or r['email']} was removed and signed out.", base)
+            r = US.get(uid)
+            n = AUTH.end_all(uid)
+            AUTH.audit("sessions.end", f"{r['email']}: {n} ended", **who)
+            return note(True, f"Ended {n} session(s) for {r['name'] or r['email']}.", base)
+        if path == f"{SET}/tenants/app":
+            cid = OB.save_reader(f.get("cid", ""))
+            AUTH.audit("tenant.app", f"reader app set to {cid}", **who)
+            return note(True, "Saved. You can connect customers now." if OB.ready() else "Saved, but the server has no reader certificate yet.", base)
+        if path == f"{SET}/tenants/add":
+            new = OB.add(f.get("who", ""), me["email"])
+            AUTH.audit("tenant.add", f"{f.get('who', '').strip()[:253]} ({new})", **who)
+            return f"{base}/{new}"
+        m = re.fullmatch(rf"{SET}/tenants/([0-9a-f-]{{36}})/(check|start|option|disconnect|forget)", path)
+        if m and m[1] in customer_tenants():
+            tid, act = m[1], m[2]
+            base = f"{base}/{tid}"
+            t = customer_tenants()[tid]
+            if act == "check":
+                t = OB.check(tid)
+                AUTH.audit("tenant.check", f"{t['name']} ({tid}): read-only access confirmed", **who)
+                return note(True, f"Connected to {t['name']}. The app can read what it needs and cannot change anything.", base)
+            if act == "start":
+                if f.get("agree") != "1":
+                    raise OB.Problem("Tick the box to confirm the customer has agreed.")
+                t = OB.start(tid)
+                AUTH.audit("tenant.start", f"{t['name']} ({tid}); customer agreement confirmed by {me['email']}", **who)
+                return note(True, f"{t['name']} is connected. The first data shows up within about 15 minutes.", base)
+            if act == "option":
+                k, on = f.get("name"), f.get("value") == "1"
+                if k not in ("exchange", "ai") or t["state"] != "active":
+                    raise OB.Problem("That choice is not available.")
+                OB.save(tid, **{k: on})
+                AUTH.audit("tenant.option", f"{t.get('name')} ({tid}): {k} {'on' if on else 'off'}", **who)
+                return note(True, f"{'Exchange reading' if k == 'exchange' else 'AI analysis'} is {'on' if on else 'off'}.", base)
+            if act == "disconnect":
+                OB.disconnect(tid)
+                AUTH.audit("tenant.disconnect", f"{t.get('name')} ({tid})", **who)
+                return note(True, "Disconnected. Nothing more is read; the data already here is kept.", base)
+            OB.forget(tid)
+            AUTH.audit("tenant.forget", f"{t.get('name') or t.get('typed')} ({tid})", **who)
+            return note(True, "Removed from the list.", f"{SET}/tenants")
+    except (US.Problem, OB.Problem) as ex:
+        return note(False, str(ex), base)
+    return None
+
+
+def consent_callback(params, ip):
+    """Microsoft sends the admin's browser back here after the approval page. Only check() decides what it means."""
+    try:
+        tid, err = OB.consent_return(params)
+    except OB.Problem as ex:
+        return note(False, str(ex), f"{SET}/tenants")
+    base = f"{SET}/tenants/{tid}"
+    if err:
+        return note(False, err, base)
+    AUTH.audit("tenant.approved", f"Microsoft reported approval for {tid}", user=LOCAL.sess, ip=ip)
+    return admin_post(f"{base}/check", {}, ip)
+
+
+def pem_to_der(path):
+    import base64
+    return base64.b64decode("".join(l.strip() for l in open(path) if not l.startswith("-----")))
+
+
+# ---------- first-run setup: open only while there is no admin ----------
+def setup_page(msg="", f=None):
+    f = f or {}
+    c = AUTH.conf()
+    val = lambda k, d="": e(f.get(k) or d)
+    m = f'<div class="msg bad">{e(msg)}</div>' if msg else ""
+    cert = '<a href="/setup/cert">m365tool-console.cer</a>' if os.path.exists(c["CERT_CRT"]) else "the certificate (<code>users.py setup-code</code> makes it)"
+    return f"""<!doctype html><html><head><meta charset="utf-8"><title>Set up · m365tool</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">{ICON_LINKS}<style>{CSS}</style></head><body>
+{IC.sprite()}<main style="max-width:760px;margin:6vh auto"><h1>Set up m365tool</h1>
+<p>You will be the first admin. After this, you add everyone else on the Users page.</p>{m}
+<form class="set card" method="post" action="/setup"><label for="code">Setup code <span class="hint">from the server:
+<code>users.py setup-code</code>, or the dashboard's service log</span></label>
+<input type="text" id="code" name="code" autocomplete="off" placeholder="XXXX-XXXX-XXXX-XXXX" value="{val("code")}">
+<label for="tenant">Your Microsoft 365 domain or tenant ID</label><input type="text" id="tenant" name="tenant" placeholder="contoso.com" value="{val("tenant", c.get("TENANT_ID", ""))}">
+<label for="cid">Sign-in app: application (client) ID</label><input type="text" id="cid" name="cid" placeholder="00000000-0000-0000-0000-000000000000" value="{val("cid", c.get("CLIENT_ID", ""))}">
+<button class="btn" type="submit">Continue with Microsoft</button></form>
+<details class="card"><summary><b>Making the sign-in app (once, about 5 minutes)</b></summary><ol>
+<li>Entra admin center &gt; App registrations &gt; New registration. Name <code>m365tool console</code>, <b>single tenant</b>.</li>
+<li>Redirect URI: platform <b>Web</b>, value <code>{e(AUTH.REDIRECT_URI)}</code>. Register.</li>
+<li>Certificates &amp; secrets &gt; Certificates &gt; Upload: {cert}. No client secret.</li>
+<li>API permissions &gt; <b>Grant admin consent</b>, so nobody sees a consent page.</li>
+<li>Copy the Application (client) ID from Overview into the box above.</li></ol></details></main></body></html>"""
+
+
+def setup_post(f, ip):
+    """Returns (address to go to, None) or (None, message)."""
+    try:
+        h = AUTH.check_setup_code(f.get("code"), ip)
+        tid, _ = OB.resolve(f.get("tenant", ""))
+        cid = f.get("cid", "").strip().lower()
+        if not GUID_RX.match(cid):
+            return None, "The application (client) ID should look like 00000000-0000-0000-0000-000000000000."
+        c = {**AUTH.conf(), "TENANT_ID": tid, "CLIENT_ID": cid}
+        if not os.path.exists(c["CERT_KEY"]):
+            return None, "The sign-in certificate is missing. Run users.py setup-code on the server."
+        return AUTH.start("/settings/users", setup={"conf": c, "code_hash": h}), None
+    except (AUTH.Refused, OB.Problem) as ex:
+        return None, str(ex)
+
+
 # ---------------------------------------------------------------- routing
 TID = r"([0-9a-f-]{36})"
 ROUTES = [
@@ -2465,6 +2780,10 @@ ROUTES = [
     (r"/reports", lambda m, p: p_fleet_reports(p)),
     (r"/mail-threats", lambda m, p: p_mail_threats(None, p)),
     (r"/settings", lambda m, p: p_settings(p)),
+    (r"/settings/users", lambda m, p: p_set_users(p)),
+    (r"/settings/users/([0-9]{1,9})/remove", lambda m, p: p_set_user_remove(m[1])),
+    (r"/settings/tenants", lambda m, p: p_set_tenants(p)),
+    (rf"/settings/tenants/{TID}", lambda m, p: p_set_tenant(m[1], p)),
     (r"/email-check", lambda m, p: p_email_check(p)),
     (r"/email-check/([0-9]{1,9})", lambda m, p: p_ec_one(int(m[1]), p)),
     (r"/email-check/([0-9]{1,9})/ai-sent", lambda m, p: p_ec_sent(int(m[1]))),
@@ -2569,9 +2888,18 @@ class Handler(BaseHTTPRequestHandler):
         params = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
         ip = self.client_address[0]
         nxt = AUTH.safe_next(params.get("next"))
+        if u.path == "/setup/cert":
+            crt = AUTH.conf()["CERT_CRT"]
+            if AUTH.needs_setup() and os.path.exists(crt):
+                return self.send(200, pem_to_der(crt), "application/pkix-cert", filename="m365tool-console.cer")
+            return self.redirect("/login")
+        if u.path == "/setup":
+            return self.send(200, setup_page()) if AUTH.needs_setup() else self.redirect("/login")
         if u.path == "/login":
             if LOCAL.sess:
                 return self.redirect(nxt)
+            if AUTH.needs_setup():
+                return self.redirect("/setup")
             msg, ok = {"out": ("You are signed out.", True),
                        "expired": ("Your session ended (30 minutes without use, or 12 hours in all). Sign in again.", False)
                        }.get(params.get("m"), ("", False))
@@ -2604,18 +2932,35 @@ class Handler(BaseHTTPRequestHandler):
     def not_admin(self):
         return self.send(403, page("Admins only", [("/", "All tenants")], "Settings are for m365tool admins."))
 
+    def same_site(self):
+        """The form was sent from one of our own pages."""
+        origin = self.headers.get("Origin") or ""
+        ref = self.headers.get("Referer") or ""
+        return (origin and urllib.parse.urlsplit(origin).netloc.lower() in ALLOWED) or \
+            (not origin and ref and urllib.parse.urlsplit(ref).netloc.lower() in ALLOWED)
+
+    def post_setup(self):
+        """First-run setup, before anyone can sign in. The one-time code stands in for a session and form token."""
+        n = int(self.headers.get("Content-Length") or 0)
+        if not AUTH.needs_setup():
+            return self.redirect("/login")
+        if not self.same_site() or not 0 < n <= 5000:
+            return self.send(403, "Refused: use the setup page itself.", "text/plain; charset=utf-8")
+        f = {k: v[0] for k, v in urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace")).items()}
+        where, msg = setup_post(f, self.client_address[0])
+        return self.redirect(where) if where else self.send(403, setup_page(msg, f))
+
     def do_POST(self):
         if not self.begin():
             return
         u = urllib.parse.urlsplit(self.path)
+        if u.path == "/setup":
+            return self.post_setup()
         if not LOCAL.sess:
             return self.refuse_signed_out(u.path in ("/settings/emailcheck/logo", "/email-check/upload"))
         if u.path.startswith("/settings") and LOCAL.sess["role"] != "admin":
             return self.not_admin()
-        origin = self.headers.get("Origin") or ""
-        ref = self.headers.get("Referer") or ""
-        same = (origin and urllib.parse.urlsplit(origin).netloc.lower() in ALLOWED) or \
-            (not origin and ref and urllib.parse.urlsplit(ref).netloc.lower() in ALLOWED)
+        same = self.same_site()
         n = int(self.headers.get("Content-Length") or 0)
         if u.path == "/settings/emailcheck/logo":
             ok = same and hmac.compare_digest(self.headers.get("X-CSRF") or "", csrf()) and 0 < n <= 1_000_000
@@ -2646,7 +2991,7 @@ class Handler(BaseHTTPRequestHandler):
             self.set_cookie("", 0)
             return self.redirect("/login?m=out")
         try:
-            where = post_route(u.path, f)
+            where = admin_post(u.path, f, self.client_address[0]) if re.match(r"/settings/(users|tenants)/", u.path) else post_route(u.path, f)
         except Exception as ex:
             self.log_error("error on POST %s: %r", u.path, ex)
             where = note(False, f"Something went wrong: {ex}")
@@ -2658,7 +3003,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.begin():
             return
         u = urllib.parse.urlsplit(self.path)
-        if u.path in ("/login", "/auth/start", "/auth/callback", "/auth/emergency"):
+        if u.path in ("/login", "/auth/start", "/auth/callback", "/auth/emergency", "/setup", "/setup/cert"):
             return self.auth_get(u)
         if u.path == "/static/nav.js":
             return self.send(200, NAV_JS, "application/javascript; charset=utf-8")
@@ -2684,6 +3029,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.not_admin()
         if u.path == "/settings/oauth/callback":
             return self.redirect(oauth_callback({k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}))
+        if u.path == "/settings/tenants/callback":
+            return self.redirect(consent_callback({k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}, self.client_address[0]))
+        if u.path == "/settings/tenants/cert":
+            if not os.path.exists(OB.CRT):
+                return self.send(404, "No certificate yet.", "text/plain; charset=utf-8")
+            return self.send(200, pem_to_der(OB.CRT), "application/pkix-cert", filename="m365tool-reader.cer")
         if u.path == "/settings/emailcheck/logo-image":
             lg = EC.logo()
             return self.send(200, lg[0], lg[1]) if lg else self.send(404, "No logo.", "text/plain; charset=utf-8")
@@ -2701,8 +3052,8 @@ class Handler(BaseHTTPRequestHandler):
             m = rx.match(path)
             if m:
                 try:
-                    if m.lastindex and m[1] and len(m[1]) == 36 and not q1("SELECT 1 FROM tenants WHERE tenant_id=?", m[1]):
-                        return self.send(404, page("Not found", [("/", "All tenants")], "Unknown tenant."))
+                    if path.startswith("/t/") and not q1("SELECT 1 FROM tenants WHERE tenant_id=?", m[1]):
+                        return self.send(404, page("Not found", [("/", "All tenants")], "No data for this tenant yet. A newly connected tenant appears after its first collection, within about 15 minutes."))
                     out = fn(m, params)
                 except Exception as ex:
                     self.log_error("error on %s: %r", path, ex)
@@ -2717,11 +3068,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         line = fmt % args
         # never log one-time sign-in codes or emergency links
-        line = re.sub(r"(/settings/oauth/callback|/auth/callback|/auth/emergency)\?\S*", r"\1?(hidden)", line)
+        line = re.sub(r"(/settings/oauth/callback|/settings/tenants/callback|/auth/callback|/auth/emergency)\?\S*", r"\1?(hidden)", line)
         sys.stdout.write("%s %s\n" % (self.address_string(), line))
         sys.stdout.flush()
 
 
 if __name__ == "__main__":
     print(f"m365tool dashboard on http://{HOST}:{PORT}", flush=True)
+    if AUTH.needs_setup():
+        print(f"No admin yet. Setup code (once, 60 minutes): {AUTH.new_setup_code()}  Open http://localhost:{PORT}/setup", flush=True)
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

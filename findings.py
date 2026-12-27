@@ -1,6 +1,6 @@
 """Posture model and rule checks, shared by the dashboard and the alert engine. Read-only."""
 import collections, datetime as dt, json, urllib.parse
-from m365lib import parse, utcnow
+from m365lib import customer_tenants, parse, utcnow
 
 MODERN_CLIENTS = {"Browser", "Mobile Apps and Desktop clients", ""}
 SOPHOS_SEV = {"high": "High", "medium": "Medium", "low": "Low"}
@@ -45,9 +45,18 @@ def snap(tid, kind):
     return (d if ok else []), taken, bool(ok)
 
 
+def mfa_report(tid):
+    """The MFA registration report: the last good copy, or None when this tenant has never given one."""
+    good = snap(tid, "mfa")
+    d = good[0] if good[2] else (_cache.get((tid, "mfa")) or (None, None))[1]
+    return d if isinstance(d, list) and (good[2] or d) else None
+
+
 def posture(tid):
     users, _, _ = snap(tid, "users")
-    mfa = {m["id"]: m for m in snap(tid, "mfa")[0]}
+    report = mfa_report(tid)
+    mfa = {m["id"]: m for m in report or []}
+    dated = any("signInActivity" in u for u in users)      # no dates at all: the tenant has no Entra ID P1
     roles = snap(tid, "roles")[0]
     skus = {s["skuId"]: s for s in snap(tid, "skus")[0]}
     ca = snap(tid, "ca_policies")[0]
@@ -66,10 +75,10 @@ def posture(tid):
         last = (u.get("signInActivity") or {}).get("lastSuccessfulSignInDateTime") or \
                (u.get("signInActivity") or {}).get("lastSignInDateTime")
         u["_last"] = last
-        u["_stale"] = (not last) or (now - parse(last)).days >= 90
+        u["_stale"] = dated and ((not last) or (now - parse(last)).days >= 90)
         u["_member"] = u.get("userType") == "Member"
-        u["_mfa_ok"] = bool(u["_mfa"].get("isMfaRegistered"))
-    return {"users": users, "roles": roles, "skus": skus, "ca": ca, "score": scores[0] if scores else None,
+        u["_mfa_ok"] = bool(u["_mfa"].get("isMfaRegistered")) if report is not None else None    # None: not known
+    return {"mfa_known": report is not None, "users": users, "roles": roles, "skus": skus, "ca": ca, "score": scores[0] if scores else None,
             "scores": scores, "security_defaults": sd, "admin_roles": admin_roles}
 
 
@@ -78,9 +87,9 @@ def user_filter(p, f):
     return {
         "all": lambda: us,
         "active": lambda: [u for u in us if u.get("accountEnabled") and u["_member"] and u["_licensed"]],
-        "nomfa": lambda: [u for u in us if u.get("accountEnabled") and u["_member"] and u["_licensed"] and not u["_mfa_ok"]],
+        "nomfa": lambda: [u for u in us if u.get("accountEnabled") and u["_member"] and u["_licensed"] and u["_mfa_ok"] is False],
         "admins": lambda: [u for u in us if u["_roles"]],
-        "admins_nomfa": lambda: [u for u in us if u["_roles"] and not u["_mfa_ok"] and u.get("accountEnabled")],
+        "admins_nomfa": lambda: [u for u in us if u["_roles"] and u["_mfa_ok"] is False and u.get("accountEnabled")],
         "disabled": lambda: [u for u in us if not u.get("accountEnabled")],
         "guests": lambda: [u for u in us if u.get("userType") == "Guest"],
         "stale": lambda: [u for u in us if u.get("accountEnabled") and u["_licensed"] and u["_stale"]],
@@ -123,6 +132,10 @@ def findings(tid):
     def event_ids(cond, *args):
         return [r["id"] for r in q(f"SELECT id FROM events WHERE tenant_id=? AND creation_time>=? AND {cond}", tid, since7, *args)]
 
+    if p["users"] and not p["mfa_known"]:
+        add("mfa_unknown", "Info", "MFA registration cannot be read for this tenant",
+            "Microsoft gives this report, the sign-in log and last sign-in dates only to tenants with Entra ID P1 (part of "
+            "Business Premium). Check MFA by hand: Entra admin center > Users > Per-user MFA.", f"{T}/users")
     anm = user_filter(p, "admins_nomfa")
     if anm:
         add("admins_nomfa", "Critical", f"{len(anm)} admin account(s) without MFA registered",
@@ -248,7 +261,9 @@ def findings(tid):
                 add("sophos_copy", "Medium", "Copying from Sophos Central is failing",
                     f"The last attempt said: {d.get('error')}. Check the Sophos credential on the Settings page.", "/settings")
     last_run = q("SELECT finished, ok FROM runs WHERE tenant_id=? ORDER BY started DESC LIMIT 1", tid)
-    if not last_run or utcnow() - parse(last_run[0]["finished"]) > dt.timedelta(hours=1):
+    if customer_tenants().get(tid, {}).get("state") == "off":
+        add("disconnected", "Info", "Disconnected: this data is no longer updated", "Reconnect it under Settings > Tenants.", f"/settings/tenants/{tid}")
+    elif not last_run or utcnow() - parse(last_run[0]["finished"]) > dt.timedelta(hours=1):
         add("collector", "High", "Collector has not reported in over an hour",
             "Audit data older than 7 days is lost if collection stops.", "/health")
     elif not last_run[0]["ok"]:
