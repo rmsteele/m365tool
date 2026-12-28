@@ -28,7 +28,12 @@ Standard library Python only (3.12); `openssl` is used to sign the client assert
 
 ## Rules
 
-- **Read-only against tenants.** Collection uses GET calls only. The single exception is starting audit feed subscriptions (`tools/startfeeds.py`, `onboard.start_feeds`), which changes no tenant data.
+- **Never changes a tenant's users, settings, policies or data.** Collection only reads. What is written, and where:
+  - alert emails, sent from the one mailbox connected in Settings (a copy lands in its Sent Items);
+  - Outlook drafts in that same mailbox, only when someone clicks the draft button in Email check; never sent. Both use the separate "m365tool mail" app (`mailsend.py`, delegated `Mail.Send` and `Mail.ReadWrite`), not the app that reads tenants;
+  - our own audit feed subscription, started once per tenant (`tools/startfeeds.py`, `onboard.start_feeds`).
+
+  `tools/exo_grant_readonly.ps1` does change Exchange (it creates and assigns read-only roles). m365tool never runs it: a tenant admin does, by hand.
 - **Read-only against Sophos Central.** `sophos.py` sends the sign-in, GET requests, and Sophos Email's quarantine search, which Sophos offers only as a POST and which changes nothing. `search()` allows exactly the two search paths and no other POST; release, delete, clawback and download are never sent. The credential's role is Service Principal ReadOnly.
 - **Encryption rule.** Everything we hold about a tenant sits on encrypted storage. On the dev VM that is the LUKS disk mounted at `/data` (`/srv/m365tool` is bound to it).
 - **No secrets in git.** Certificates, keys, tenant IDs, the database and raw audit data live outside this folder (`/srv/m365tool/secrets`, `config`, `state`, `raw`). `.gitignore` blocks them as a second safeguard.
@@ -128,7 +133,8 @@ makes the pair. A customer's Global Administrator approves it from a link, then 
 
 - **Read-only is checked, not assumed.** `check()` reads the permissions out of the tokens Microsoft issues and refuses
   the tenant if there is any permission outside `APIS`/`OPTIONAL`, or an admin role on the app. An already connected
-  tenant that fails this check stops being collected. There is no option that creates apps or grants in a tenant.
+  tenant that fails this check stops being collected. It cannot see roles given inside Exchange itself; there the
+  grant script is what keeps the app to read-only roles. There is no option that creates apps or grants in a tenant.
 - **Nothing starts by itself.** No collection until Start, which needs a tick that the customer agreed. Exchange reading
   and AI analysis are off until turned on per tenant; `analyst.analyze()` refuses a tenant without that choice.
 - **No Entra ID P1:** no sign-in log, last sign-in dates or MFA report. These show as unknown, never as missing MFA.
@@ -255,7 +261,7 @@ Mailbox forwarding, Mail flow rules, Suspicious mail rules, Auto-forwarding poli
 log, including `UpdateInboxRules` from Outlook). Outlook client-only rules keep some details on the PC that made them;
 Exchange lists them with less detail. All tenants are Exchange Online, so on-premises Exchange is not read.
 
-One-time per tenant setup (a tenant admin does it; m365tool never changes a tenant):
+One-time per tenant setup (a tenant admin does it by hand; m365tool never runs it):
 1. Add the application permission Office 365 Exchange Online `Exchange.ManageAsApp` to the read-only app and grant consent.
 2. Run `tools/exo_grant_readonly.ps1` (device-code sign-in). It creates the Exchange service principal, a custom role
    "m365tool Inbox Rule Reader" cut down to `Get-InboxRule` only (Microsoft's view-only roles lack it), and assigns that

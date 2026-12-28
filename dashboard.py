@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""m365tool dev dashboard: drill-down pages over the collector's database. Read-only, GET only.
+"""m365tool dev dashboard: drill-down pages over the collector's database, plus Settings and Email check.
 
 Levels: all tenants -> one tenant -> category -> item -> raw record.
 Listens on 127.0.0.1 only; reach it through an SSH tunnel.
@@ -1620,7 +1620,7 @@ def p_mail_threat(tid, mid):
 
 
 # ---------------------------------------------------------------- settings (the only pages that change anything,
-# and only m365tool's own config files: never the tenant)
+# and only m365tool's own config files; Email check can also save a draft in the connected mailbox)
 import alerts as AL, mailsend, settings as ST
 
 ALLOWED = {"localhost:8443", "127.0.0.1:8443"}
@@ -1723,7 +1723,7 @@ alerts@ is best). Microsoft shows its consent page; accept it. That is the only 
 <p class="muted">m365tool can then send only as that one mailbox. To stop it, click Disconnect here, or remove the app under
 Enterprise applications in that tenant.</p></details>'''
     return page("Settings", [("/", "All tenants"), (None, "Settings")], set_tabs("") + msg + form + sophos_settings(c) + ec_settings(c) + exo_settings(),
-                "Changes here affect m365tool only. Nothing is ever written to a tenant.")
+                "Changes here affect m365tool only. m365tool never changes a tenant's users, settings or policies. It writes only to the mailbox you connect here: alert emails it sends, and Outlook drafts you ask for.")
 
 
 def sophos_settings(c):
@@ -2163,7 +2163,7 @@ or Files tab, or run these in Exchange Online PowerShell after <code>Connect-Exc
 {copy_block("ec-cmds", chr(10).join(cmds), "Copy commands", nowrap=True)}
 <p><b>Sophos Email</b> (if the customer uses it): Sophos Central &gt; the customer &gt; Email Protection &gt; Settings or Policies &gt;
 Allow/Block lists, and add the sender address or domain to the block list. m365tool is read-only toward Sophos, so this is a manual step.</p>
-<p class="muted">m365tool never changes a tenant: you run these yourself. Senders on free mail services and real companies are blocked by
+<p class="muted">m365tool does not change block lists: you run these yourself. Senders on free mail services and real companies are blocked by
 address only, never by whole domain.</p></div>''')
     # report to authorities
     if ai.get("report_to_authorities") or verdict in ("Phishing", "Malware", "Fraud / business email compromise", "Scam"):
@@ -2561,7 +2561,7 @@ def p_set_tenants(params):
                 f'<button class="btn" type="submit">Next</button></form><p class="muted">Nothing is collected until you check the connection and click Start. '
                 f'Have the customer\'s written agreement first: m365tool will hold their sign-in and audit logs.</p></div>')
     out += reader_setup()
-    return page("Tenants", crumbs, out, "Every tenant m365tool reads. It reads only; it has no permission to change one.")
+    return page("Tenants", crumbs, out, "Every tenant m365tool reads. It never changes a tenant's users, settings or policies. Alert emails and Outlook drafts use only the mailbox connected under General.")
 
 
 def ST_primary():
@@ -2631,7 +2631,7 @@ def p_set_tenant(tid, params):
                 f'Microsoft lists exactly what the app can read.</p>{copy_block("clink", link, "Copy link")}'
                 f'<p><a class="btn sec" href="{e(link)}" rel="noreferrer">Open it here</a></p><p class="muted">Open it here if you hold their admin account. If you send the link instead, their browser '
                 'ends on a page that will not load (it points at this server); the approval still counts. Tell them to expect that.</p></div>')
-        out += (f'<h2>2. Check the connection</h2><div class="card">{ok if chk else ""}<p>Reads the tenant\'s name, tests each permission, and makes sure the app cannot change anything.</p>'
+        out += (f'<h2>2. Check the connection</h2><div class="card">{ok if chk else ""}<p>Reads the tenant\'s name, tests each permission, and makes sure the app has only read permissions and no Entra admin role that can make changes.</p>'
                 + btn(f"{T}/check", "Check again" if chk else "Check now", "sec" if chk else "") + "</div>" + (facts if chk else ""))
         out += '<h2>3. Start</h2><div class="card">' + (
             f'<p>Is <b>{e(name)}</b> the right customer? Starting turns on Microsoft\'s audit feed for m365tool and begins collecting: up to 7 days back, then every 15 minutes.</p>'
@@ -2684,7 +2684,7 @@ def admin_post(path, f, ip):
             if act == "check":
                 t = OB.check(tid)
                 AUTH.audit("tenant.check", f"{t['name']} ({tid}): read-only access confirmed", **who)
-                return note(True, f"Connected to {t['name']}. The app can read what it needs and cannot change anything.", base)
+                return note(True, f"Connected to {t['name']}. The app has the read permissions it needs, and no write permission or Entra admin role that can make changes.", base)
             if act == "start":
                 if f.get("agree") != "1":
                     raise OB.Problem("Tick the box to confirm the customer has agreed.")

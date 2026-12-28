@@ -334,7 +334,7 @@ class Tenants(Base):
         self.assertIn("Check the connection first", page)
         self.assertIn(f"login.microsoftonline.com/{CUST}/adminconsent", page)
         self.assertIn("Check the connection first", self.w.follow(self.w.post(T + "/start", {"agree": "1"})))
-        self.assertIn("cannot change anything", self.w.follow(self.w.post(T + "/check")))
+        self.assertIn("no write permission", self.w.follow(self.w.post(T + "/check")))
         self.assertIn("Cust &amp; Co", self.w.get(T)[2])
         self.assertEqual(ms.posts, [], "checking must only read")
         self.assertIn("Tick the box", self.w.follow(self.w.post(T + "/start")))
@@ -410,7 +410,7 @@ class Tenants(Base):
         self.assertIn("different tenant", cb(state=st, tenant=OWN, admin_consent="True"))
         self.assertIn("denied it", cb(state=st, error="access_denied", error_description="denied it"))
         self.assertNotIn("checked", self.state())
-        self.assertIn("cannot change anything", cb(state=st, tenant=CUST, admin_consent="True"))
+        self.assertIn("no write permission", cb(state=st, tenant=CUST, admin_consent="True"))
 
     def test_bad_input(self):
         for v in ("", "nodot", "../x.com", "a.com/x", "a b.com", "http://x.com", "x.com?y"):
