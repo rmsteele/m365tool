@@ -281,7 +281,7 @@ for _id, _title, _desc, _kind in (
          "with Outlook-only conditions or actions, or in error.", "legacy"),
         ("mail_rules_forwarding", "Mailbox forwarding (current)", "Mailboxes forwarding all their mail somewhere.", "forwarding"),
         ("mail_rules_transport", "Mail flow rules (current)", "Organization-wide rules on all mail.", "transport"),
-        ("mail_rules_flagged", "Suspicious mail rules", "Rules and forwards m365tool flags as threats, open or resolved.", "flagged"),
+        ("mail_rules_flagged", "Suspicious mail rules", "Rules and forwards m365tool flags as threats: open, marked as expected, or resolved.", "flagged"),
         ("mail_rules_policy", "Auto-forwarding policy", "Whether the organization lets mail be forwarded outside automatically.", "policy")):
     rep(_id, "exchange", _title, _desc, "custom", fn="mail_rules", which=_kind)
 ev("mail_rule_changes", "exchange", "All mail rule changes (audit log)", "Every change to inbox rules (Outlook and web), "

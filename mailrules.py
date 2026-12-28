@@ -2,8 +2,12 @@
 """Mail threat detector: suspicious inbox rules, mailbox forwarding and mail-flow (transport) rules.
 
 Reads the audit events the collector stored and keeps one row per rule or forward in `mail_threats`.
-A threat stays open until the audit log shows it removed, disabled or cleared, or an operator resolves it
-here. It does not age out after 7 days like the other findings.
+A threat stays open until the audit log or the hourly Exchange inventory shows it removed, disabled or cleared, or an
+admin marks it as expected. It does not age out after 7 days like the other findings.
+
+Expected: silenced for everyone, but only as it is now. The approval holds a fingerprint of the whole rule (conditions
+too, not only where mail goes). It opens again when the inventory shows a different rule, when a second rule has the
+same name, or when an audit record shows an edit made after the approved state was read, even one that was undone.
 
 What gets flagged (High; Critical when mail leaves the organization):
   - inbox rules that forward, redirect or forward-as-attachment
@@ -18,10 +22,10 @@ Inbox rules with none of these stay in the ordinary "inbox rule changes" finding
 
   mailrules.py scan                     process new audit events (the alert engine runs this every pass)
   mailrules.py list [all]               open threats (or all)
-  mailrules.py resolve <id> <note...>   mark one resolved by hand, e.g. a false positive
+  mailrules.py expect <id> <note...>    mark one as expected (same as the button in the dashboard)
   mailrules.py rescan                   forget the cursor and re-read every stored event
 """
-import json, logging, re, sys
+import hashlib, json, logging, re, sys
 from m365lib import db, iso, utcnow
 
 log = logging.getLogger("mailrules")
@@ -34,6 +38,8 @@ CREATE TABLE IF NOT EXISTS mail_threats (id INTEGER PRIMARY KEY AUTOINCREMENT, t
 CREATE INDEX IF NOT EXISTS mt_status ON mail_threats(status);
 CREATE TABLE IF NOT EXISTS mail_scan (tenant_id TEXT PRIMARY KEY, last_rowid INTEGER);
 """
+
+ADDED = ("print", "ex_by", "ex_at", "ex_note", "ex_seen", "ex_print", "ex_ended")    # columns added later, all TEXT
 
 RULE_SET = {"new-inboxrule", "set-inboxrule", "enable-inboxrule"}
 RULE_OFF = {"remove-inboxrule", "disable-inboxrule"}
@@ -213,36 +219,107 @@ def judge_rule(name, st, domains):
 # ---------------------------------------------------------------- the store
 def prepare(conn):
     conn.executescript(SCHEMA)
+    have = {r[1] for r in conn.execute("PRAGMA table_info(mail_threats)")}
+    for c in ADDED:
+        if c not in have:
+            conn.execute(f"ALTER TABLE mail_threats ADD COLUMN {c} TEXT")
     conn.commit()
 
 
-def upsert(conn, tid, key, kind, mailbox, name, sev, reasons, actions, targets, ext, rec, ev_id, when):
+# Fields that change without the rule doing anything different.
+VOLATILE = {"priority", "identity", "ruleidentity", "enabled", "state", "errortype", "inerror", "isvalid", "supportedbytask",
+            "whenchanged"}
+
+
+def fingerprint(items):
+    """One hash for everything Exchange lists under a rule key (names are not unique, so there can be several)."""
+    def norm(v):
+        return sorted(norm(x) for x in v) if isinstance(v, list) else " ".join(str(v).split())
+    rows = sorted(json.dumps({k.lower(): norm(v) for k, v in i.items() if k.lower() not in VOLATILE and v not in (None, "", [])},
+                             sort_keys=True) for i in items)
+    return hashlib.sha256("\n".join(rows).encode()).hexdigest()
+
+
+def version(t):
+    """What the admin is looking at. The form sends it back, so a rule that changed meanwhile is not approved unseen."""
+    return hashlib.sha256("|".join(str(t.get(k) or "") for k in ("sev", "actions", "targets", "print")).encode()).hexdigest()[:24]
+
+
+def expect(conn, tid, mid, by, note, seen=None):
+    """Mark one open threat as expected. Returns the row as it was; raises ValueError in plain words."""
+    prepare(conn)
+    note = " ".join((note or "").split())[:300]
+    if len(note) < 3:
+        raise ValueError("Write a short note saying why this is expected.")
+    row = conn.execute("SELECT * FROM mail_threats WHERE id=?" + (" AND tenant_id=?" if tid else ""), (mid, tid) if tid else (mid,)).fetchone()
+    if not row or row["status"] != "open":
+        raise ValueError("That one is no longer open.")
+    t = dict(row)
+    if seen is not None and seen != version(t):
+        raise ValueError("The rule changed while the page was open. Look at it again before approving it.")
+    n = conn.execute("UPDATE mail_threats SET status='expected', ex_by=?, ex_at=?, ex_note=?, ex_seen=last_seen, ex_print=print, ex_ended=NULL "
+                     "WHERE id=? AND status='open' AND last_event IS ? AND print IS ? AND actions IS ? AND targets IS ?",
+                     (by, iso(utcnow()), note, mid, t["last_event"], t["print"], t["actions"], t["targets"])).rowcount
+    conn.commit()
+    if not n:
+        raise ValueError("The rule changed just now. Look at it again before approving it.")
+    return t
+
+
+def unexpect(conn, tid, mid):
+    """Undo: the alert is open again."""
+    n = conn.execute("UPDATE mail_threats SET status='open', ex_by=NULL, ex_at=NULL, ex_note=NULL, ex_seen=NULL, ex_print=NULL "
+                     "WHERE id=? AND tenant_id=? AND status='expected'", (mid, tid)).rowcount
+    conn.commit()
+    return bool(n)
+
+
+def still_expected(conn, row, actions, targets, ev_id, when, fp):
+    """Is this the rule the admin approved?"""
+    if ev_id != "inventory":               # an audit record: only edits made after the approved state count
+        return (when or "").rstrip("Z") <= (row["ex_seen"] or "").rstrip("Z")
+    if row["ex_print"]:
+        return fp == row["ex_print"]
+    if json.loads(row["actions"] or "[]") != actions or json.loads(row["targets"] or "[]") != targets:
+        return False                       # approved from an audit record alone, and Exchange shows something else
+    conn.execute("UPDATE mail_threats SET ex_print=? WHERE id=?", (fp, row["id"]))
+    return True
+
+
+def upsert(conn, tid, key, kind, mailbox, name, sev, reasons, actions, targets, ext, rec, ev_id, when, fp=None):
     row = conn.execute("SELECT * FROM mail_threats WHERE tenant_id=? AND rule_key=?", (tid, key)).fetchone()
     actor = rec.get("UserId") or (row["actor"] if row else "") or ""
     ip = rec.get("ClientIP") or rec.get("ClientIPAddress") or (row["client_ip"] if row else "") or ""
     if row is not None and row["status"] == "resolved" and (row["resolved_at"] or "") >= (when or "").rstrip("Z"):
         return "stale"                      # an old record arriving after the rule was already seen removed
+    if row is not None and row["status"] == "expected" and still_expected(conn, row, actions, targets, ev_id, when, fp):
+        if ev_id == "inventory":
+            conn.execute("UPDATE mail_threats SET last_seen=? WHERE id=?", (when, row["id"]))
+        return "expected"
     if row is None:
         conn.execute("INSERT INTO mail_threats (tenant_id, rule_key, kind, mailbox, rule_name, sev, reasons, actions, targets, "
-                     "external, actor, client_ip, first_event, last_event, events, first_seen, last_seen, status) "
-                     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'open')",
+                     "external, actor, client_ip, first_event, last_event, events, first_seen, last_seen, print, status) "
+                     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'open')",
                      (tid, key, kind, mailbox, name, sev, json.dumps(reasons), json.dumps(actions), json.dumps(targets),
-                      json.dumps(ext), actor, ip, ev_id, ev_id, json.dumps([ev_id]), when, when))
+                      json.dumps(ext), actor, ip, ev_id, ev_id, json.dumps([ev_id]), when, when, fp))
         return "new"
     evs = json.loads(row["events"] or "[]")
     if ev_id not in evs:
         evs.append(ev_id)
     conn.execute("UPDATE mail_threats SET sev=?, reasons=?, actions=?, targets=?, external=?, actor=?, client_ip=?, "
-                 "last_event=?, events=?, last_seen=?, status='open', resolved_at=NULL, resolved_how=NULL WHERE id=?",
+                 "last_event=?, events=?, last_seen=?, print=?, ex_ended=CASE WHEN status='expected' THEN ? ELSE ex_ended END, "
+                 "status='open', resolved_at=NULL, resolved_how=NULL WHERE id=?",
                  (sev, json.dumps(reasons), json.dumps(actions), json.dumps(targets), json.dumps(ext), actor, ip,
-                  ev_id, json.dumps(evs[-50:]), when, row["id"]))
+                  ev_id, json.dumps(evs[-50:]), when, fp, when, row["id"]))
     return "reopened" if row["status"] != "open" else "updated"
 
 
 def resolve(conn, tid, key, how, ev_id, when):
-    row = conn.execute("SELECT id, status, events FROM mail_threats WHERE tenant_id=? AND rule_key=?", (tid, key)).fetchone()
-    if not row or row["status"] != "open":
+    row = conn.execute("SELECT id, status, events, ex_seen FROM mail_threats WHERE tenant_id=? AND rule_key=?", (tid, key)).fetchone()
+    if not row or row["status"] not in ("open", "expected"):
         return False
+    if row["status"] == "expected" and ev_id and (when or "").rstrip("Z") <= (row["ex_seen"] or "").rstrip("Z"):
+        return False                       # an old record: the approved rule was read after this
     evs = json.loads(row["events"] or "[]") + ([ev_id] if ev_id else [])
     conn.execute("UPDATE mail_threats SET status='resolved', resolved_at=?, resolved_how=?, events=?, last_event=? WHERE id=?",
                  (when, how, json.dumps(evs[-50:]), ev_id, row["id"]))
@@ -344,7 +421,7 @@ def scan(conn, tid, full=False):
     marks = ",".join("?" * len(OPS))
     evs = conn.execute(f"SELECT rowid, id, operation, creation_time, raw FROM events WHERE tenant_id=? AND rowid>? "
                        f"AND operation IN ({marks}) ORDER BY creation_time, rowid", (tid, start, *OPS)).fetchall()
-    stats = {"new": 0, "updated": 0, "reopened": 0, "resolved": 0, "stale": 0}
+    stats = {"new": 0, "updated": 0, "reopened": 0, "resolved": 0, "stale": 0, "expected": 0}
     for ev in evs:
         try:
             handle(conn, tid, ev, domains, stats)
@@ -369,8 +446,14 @@ def inventory(conn, tid, data):
     prepare(conn)
     domains = org_domains(conn, tid)
     when = (data.get("taken") or iso(utcnow())).rstrip("Z")
-    stats = {"new": 0, "updated": 0, "reopened": 0, "resolved": 0, "stale": 0}
-    seen = set()
+    stats = {"new": 0, "updated": 0, "reopened": 0, "resolved": 0, "stale": 0, "expected": 0}
+    seen, listed = set(), {}
+    for r in data.get("inbox_rules") or []:
+        if str(r.get("Enabled")).lower() != "false":
+            listed.setdefault(f"inbox|{(r.get('mailbox') or '').lower()}|{(r.get('Name') or '').strip().lower()}", []).append(r)
+    for t in data.get("transport_rules") or []:
+        if (t.get("State") or "").lower() == "enabled":
+            listed.setdefault(f"transport|{(t.get('Name') or '').strip().lower()}", []).append(t)
     failed_mbx = {e.split(" ", 2)[1].split(":")[0].lower() for e in data.get("errors") or [] if e.startswith("Get-InboxRule")}
     for r in data.get("inbox_rules") or []:
         mbx = (r.get("mailbox") or "").lower()
@@ -387,7 +470,7 @@ def inventory(conn, tid, data):
         if sev:
             seen.add(key)
             stats[upsert(conn, tid, key, "inbox_rule", mbx, name, sev, reasons, actions, targets, ext,
-                         {}, "inventory", when)] += 1
+                         {}, "inventory", when, fingerprint(listed[key]))] += 1
     for m in data.get("mailboxes") or []:
         mbx = (m.get("smtp") or m.get("upn") or "").lower()
         fwd = addresses(m.get("forwarding_smtp")) + addresses(m.get("forwarding_address"))
@@ -401,7 +484,8 @@ def inventory(conn, tid, data):
         key = f"forward|{mbx}"
         seen.add(key)
         stats[upsert(conn, tid, key, "mailbox_forward", mbx, "", "Critical" if ext else "High", reasons,
-                     [f"forwards all mail to {', '.join(targets)}"], targets, ext, {}, "inventory", when)] += 1
+                     [f"forwards all mail to {', '.join(targets)}"], targets, ext, {}, "inventory", when,
+                     fingerprint([{"to": sorted(targets), "keep": keep}]))] += 1
     for t in data.get("transport_rules") or []:
         if (t.get("State") or "").lower() != "enabled":
             continue
@@ -421,9 +505,9 @@ def inventory(conn, tid, data):
         stats[upsert(conn, tid, key, "transport_rule", "(all mailboxes)", name, "Critical" if ext else "High",
                      ["an organization-wide mail flow rule copies or redirects mail" +
                       (f" to an outside address ({', '.join(ext)})" if ext else "")],
-                     actions, sorted(set(targets)), ext, {}, "inventory", when)] += 1
+                     actions, sorted(set(targets)), ext, {}, "inventory", when, fingerprint(listed[key]))] += 1
     if data.get("ok") and not any(e.startswith(("Get-EXOMailbox", "Get-TransportRule")) for e in data.get("errors") or []):
-        for t in open_threats(conn, tid):
+        for t in open_threats(conn, tid, ("open", "expected")):
             if t["rule_key"] in seen or (t["last_seen"] or "") > when:
                 continue
             if t["kind"] == "inbox_rule" and t["mailbox"] in failed_mbx:
@@ -435,9 +519,9 @@ def inventory(conn, tid, data):
     return stats
 
 
-def open_threats(conn, tid=None):
+def open_threats(conn, tid=None, states=("open",)):
     try:
-        sql = "SELECT * FROM mail_threats WHERE status='open'" + (" AND tenant_id=?" if tid else "") + \
+        sql = f"SELECT * FROM mail_threats WHERE status IN ({','.join(repr(s) for s in states)})" + (" AND tenant_id=?" if tid else "") + \
               " ORDER BY CASE sev WHEN 'Critical' THEN 0 ELSE 1 END, last_seen DESC"
         return [dict(r) for r in conn.execute(sql, (tid,) if tid else ())]
     except Exception:          # table not made yet
@@ -449,7 +533,8 @@ def describe(t):
     what = {"inbox_rule": f'inbox rule "{t["rule_name"]}"', "mailbox_forward": "mailbox forwarding",
             "transport_rule": f'mail flow rule "{t["rule_name"]}"'}[t["kind"]]
     reasons = json.loads(t["reasons"] or "[]")
-    return f'#{t["id"]} {t["mailbox"]}: {what}' + (f' - {reasons[0]}' if reasons else "")
+    return f'#{t["id"]} {t["mailbox"]}: {what}' + (f' - {reasons[0]}' if reasons else "") + \
+        (" (changed after it was marked as expected)" if t.get("ex_ended") else "")
 
 
 # ---------------------------------------------------------------- commands
@@ -468,11 +553,10 @@ if __name__ == "__main__":
         for t in rows:
             print(f'[{t["status"]}] [{t["sev"]}] {describe(dict(t))}' + (f' -- {t["resolved_how"]}' if t["resolved_how"] else ""))
         print(f"{len(rows)} threat(s)")
-    elif args[0] == "resolve" and len(args) >= 3:
-        note = " ".join(args[2:])
-        n = conn.execute("UPDATE mail_threats SET status='resolved', resolved_at=?, resolved_how=? WHERE id=? AND status='open'",
-                         (iso(utcnow()), "by operator: " + note, int(args[1]))).rowcount
-        conn.commit()
-        print("resolved" if n else "no open threat with that id")
+    elif args[0] == "expect" and len(args) >= 3:
+        try:
+            print("expected:", describe(expect(conn, None, int(args[1]), "server command line", " ".join(args[2:]))))
+        except ValueError as ex:
+            print(ex)
     else:
         print(__doc__)

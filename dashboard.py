@@ -277,7 +277,7 @@ document.querySelectorAll('[data-copy]').forEach(function(btn){
   if (w) img.style.maxWidth = Math.round(w * 0.84375) + 'px';
 })();
 /* Mail threat banner: flashes on every page while a suspicious rule or forward is open. "Hide for 15 min" hides it in
-   this browser only; it comes back after 15 minutes, or at once when a new threat appears, until all are resolved. */
+   this browser only; it comes back after 15 minutes, or at once when a new threat appears, until each is gone or marked as expected. */
 (function(){
   var KEY = 'm365tool.mailThreatHide', HIDE_MS = 15 * 60 * 1000;
   function box(){ return document.getElementById('mtalert'); }
@@ -1323,7 +1323,7 @@ def user_link(tid, upn):
 
 # ---------------------------------------------------------------- message finder and message history
 import time as _time
-import mailtrace as MT
+import mailrules as MR, mailtrace as MT
 
 JOBS, JLOCK = {}, threading.Lock()
 
@@ -1593,11 +1593,11 @@ def p_message(tid, params):
 
 
 def p_mail_threats(tid, params):
-    status = params.get("status") if params.get("status") in ("open", "resolved", "all") else "open"
+    status = params.get("status") if params.get("status") in ("open", "expected", "resolved", "all") else "open"
     rows = mail_threat_rows(tid, status)
     base = f"/t/{tid}/mail-threats" if tid else "/mail-threats"
     pills = "".join(f'<a class="pill {"on" if status == s else ""}" href="{e(url(base, status=s))}">{lab}</a>'
-                    for s, lab in (("open", "Open"), ("resolved", "Resolved"), ("all", "All")))
+                    for s, lab in (("open", "Open"), ("expected", "Expected"), ("resolved", "Resolved"), ("all", "All")))
     out = []
     for t in rows:
         T = f'/t/{t["tenant_id"]}'
@@ -1613,12 +1613,67 @@ def p_mail_threats(tid, params):
                                                               "Last change", "Status"]
     crumbs = [("/", "All tenants")] + ([(f"/t/{tid}", q1("SELECT name FROM tenants WHERE tenant_id=?", tid) or tid)] if tid else []) + \
         [(None, "Mail threats")]
-    return page("Mail threats", crumbs, pills + table(cols, out, "No suspicious mailbox rules or forwards."),
+    return page("Mail threats", crumbs, shown_note(params) + pills + table(cols, out, "No suspicious mailbox rules or forwards."),
                 "Inbox rules, mailbox forwarding and mail flow rules that look like an attacker set them up. Each stays "
-                "open until the audit log shows it removed, turned off or cleared.")
+                "open until it is removed, turned off or cleared, or an admin marks it as expected.")
 
 
-def p_mail_threat(tid, mid):
+def rule_text(tid, t):
+    """(what Exchange lists for this rule in the last hourly read, when it was read)."""
+    r = q("SELECT taken, data FROM snapshots WHERE tenant_id=? AND kind='exo'", tid)
+    d = json.loads(r[0]["data"]) if r else {}
+    name = (t["rule_name"] or "").strip().lower()
+    if t["kind"] == "inbox_rule":
+        rows = [x for x in d.get("inbox_rules") or [] if (x.get("mailbox") or "").lower() == t["mailbox"] and
+                (x.get("Name") or "").strip().lower() == name and str(x.get("Enabled")).lower() != "false"]
+    elif t["kind"] == "transport_rule":
+        rows = [x for x in d.get("transport_rules") or [] if (x.get("Name") or "").strip().lower() == name and
+                (x.get("State") or "").lower() == "enabled"]
+    else:
+        rows = []
+    return [str(x.get("Description") or "").strip() or "(Exchange gives no description)" for x in rows], (r[0]["taken"] if r else "")
+
+
+def expect_card(tid, t):
+    P = f"/t/{tid}/mail-threat/{t['id']}"
+    admin = (getattr(LOCAL, "sess", None) or {}).get("role") == "admin"
+    if t["status"] == "expected":
+        return (f'<div class="card"><b>Marked as expected</b><p>This rule is silent while it stays as it is. If it changes, the alert comes back.</p>'
+                + (btn(f"{P}/unexpect", "Alert on this again") if admin else "") + "</div>")
+    if t["status"] != "open":
+        return ""
+    if not admin:
+        return '<div class="card"><b>Expected?</b><p>An m365tool admin can mark this rule as expected.</p></div>'
+    warn = ("<p><b>This one sends mail outside the organization.</b> Approve it only if the customer confirmed that the outside address is theirs "
+            "and still wanted.</p>" if t["sev"] == "Critical" else "")
+    return (f'<form class="set" method="post" action="{P}/expect">{hidden()}<input type="hidden" name="seen" value="{MR.version(t)}">'
+            f'<fieldset><legend>Is this rule expected?</legend>{warn}<p>Marking it stops the banner and alerts for this rule, for everyone. '
+            'If the rule changes in any way, the alert comes back.</p><label for="exnote">Why it is expected, and who confirmed it</label>'
+            '<input type="text" id="exnote" name="note" required minlength="3" maxlength="300">'
+            '<button class="btn" type="submit">Mark as expected</button></fieldset></form>')
+
+
+def threat_post(tid, mid, act, f, ip):
+    base = f"/t/{tid}/mail-threat/{mid}"
+    if LOCAL.sess["role"] != "admin":
+        return note(False, "Only an m365tool admin can do that. Nothing was changed.", base)
+    conn = db()
+    try:
+        if act == "unexpect":
+            if not MR.unexpect(conn, tid, int(mid)):
+                return note(False, "That one is not marked as expected.", base)
+            AUTH.audit("mailrule.unexpected", f"#{mid} in {tenant_name(tid)}", user=LOCAL.sess, ip=ip)
+            return note(True, "This rule alerts again.", base)
+        t = MR.expect(conn, tid, int(mid), LOCAL.sess["email"], f.get("note", ""), f.get("seen", ""))
+    except ValueError as ex:
+        return note(False, f"{ex} Nothing was changed.", base)
+    finally:
+        conn.close()
+    AUTH.audit("mailrule.expected", f"{tenant_name(tid)}: {MR.describe(t)}. Note: {f.get('note', '')[:300]}", user=LOCAL.sess, ip=ip)
+    return note(True, f"Marked as expected: {t['mailbox']}, {threat_label(t)}.", f"/t/{tid}/mail-threats")
+
+
+def p_mail_threat(tid, mid, params):
     r = q("SELECT * FROM mail_threats WHERE tenant_id=? AND id=?", tid, int(mid)) if mid.isdigit() else []
     if not r:
         return None
@@ -1630,18 +1685,23 @@ def p_mail_threat(tid, mid):
     ext = set(json.loads(t["external"] or "[]"))
     evs = json.loads(t["events"] or "[]")
     st = (f'<span class="sev okb">Resolved</span> {when(t["resolved_at"])} · {e(t["resolved_how"])}' if t["status"] == "resolved"
-          else f'<span class="sev {e(t["sev"])}">Open</span>')
+          else f'<span class="sev okb">Expected</span> by {e(t["ex_by"])}, {when(t["ex_at"])}: {e(t["ex_note"])}' if t["status"] == "expected"
+          else f'<span class="sev {e(t["sev"])}">Open</span>' + (
+              f' <b>Changed after it was marked as expected</b> by {e(t["ex_by"])}, {when(t["ex_at"])}: {e(t["ex_note"])}' if t.get("ex_ended") else ""))
+    full, read = rule_text(tid, t)
     kv = [("Status", st), ("Severity", f'<span class="sev {e(t["sev"])}">{e(t["sev"])}</span>'),
           ("Mailbox", user_link(tid, t["mailbox"]) if "@" in (t["mailbox"] or "") else e(t["mailbox"])),
           ("What", e(threat_label(t))),
           ("What it does", e("; ".join(acts)) or "—"),
+          *([("Full rule", (f"<b>{len(full)} rules share this name; marking covers all of them.</b>" if len(full) > 1 else "") +
+              "".join(f'<pre style="white-space:pre-wrap">{e(x)}</pre>' for x in full) + f'<span class="muted">read from Exchange {when(read)}</span>')] if full else []),
           ("Why it was flagged", '<ul class="why">' + "".join(f"<li>{e(x)}</li>" for x in reasons) + "</ul>"),
           ("Sends mail to", ", ".join(a(url(f"{T}/mail-threats", status="all"), x) + (" <b>(outside the organization)</b>" if x in ext else "")
                                       for x in targets) or "—"),
           ("Changed by", user_link(tid, t["actor"]) if "@" in (t["actor"] or "") else e(t["actor"] or "—")),
           ("From IP address", a(url(f"{T}/signins", ip=t["client_ip"].split("]")[0].strip("[")), t["client_ip"]) if t["client_ip"] else "—"),
           ("First seen", when(t["first_seen"])), ("Last change", when(t["last_seen"])),
-          ("Audit records", " · ".join(a(f"{T}/event/{x}", f"record {i + 1}") for i, x in enumerate(evs)) or "—")]
+          ("Audit records", " · ".join("hourly Exchange read" if x == "inventory" else a(f"{T}/event/{x}", f"record {i + 1}") for i, x in enumerate(evs)) or "—")]
     info = '<div class="card"><table class="kv">' + "".join(f"<tr><td>{k}</td><td>{v}</td></tr>" for k, v in kv) + "</table></div>"
     mbx = t["mailbox"] or "<mailbox>"
     name = (t["rule_name"] or "").replace('"', '`"')
@@ -1656,12 +1716,11 @@ def p_mail_threat(tid, mid):
              '<li>Remove it (Exchange Online PowerShell below, or Exchange admin center / Outlook on the web &gt; Rules).</li>'
              '<li>Reset the password, revoke sessions and check the account\'s MFA methods.</li>'
              f'<li>Check the mailbox\'s recent sign-ins: {a(url(f"{T}/signins", user=t["mailbox"]), "sign-ins for " + (t["mailbox"] or ""))}.</li>'
-             '<li>This page turns Resolved by itself on the next collector run after the audit log shows the removal. '
-             'For a false positive, run <code>mailrules.py resolve ' + str(t["id"]) + ' &lt;note&gt;</code> on the VM.</li></ol>'
+             '<li>This page turns Resolved by itself after the audit log or the hourly Exchange read shows it is gone.</li></ol>'
              + ("<pre>" + e("\n".join(fix)) + "</pre>" if fix else "") + "</div>")
     tname = q1("SELECT name FROM tenants WHERE tenant_id=?", tid) or tid
     return page(f"Mail threat #{t['id']}", [("/", "All tenants"), (T, tname), (f"{T}/mail-threats", "Mail threats"),
-                                            (None, f"#{t['id']}")], info + steps,
+                                            (None, f"#{t['id']}")], shown_note(params) + info + expect_card(tid, t) + (steps if t["status"] == "open" else ""),
                 f"{threat_label(t)} on {t['mailbox']}")
 
 
@@ -2932,7 +2991,7 @@ ROUTES = [
     (r"/email-check/([0-9]{1,9})", lambda m, p: p_ec_one(int(m[1]), p)),
     (r"/email-check/([0-9]{1,9})/ai-sent", lambda m, p: p_ec_sent(int(m[1]))),
     (rf"/t/{TID}/mail-threats", lambda m, p: p_mail_threats(m[1], p)),
-    (rf"/t/{TID}/mail-threat/([0-9]{{1,9}})", lambda m, p: p_mail_threat(m[1], m[2])),
+    (rf"/t/{TID}/mail-threat/([0-9]{{1,9}})", lambda m, p: p_mail_threat(m[1], m[2], p)),
     (rf"/t/{TID}", lambda m, p: p_tenant(m[1])),
     (rf"/t/{TID}/findings", lambda m, p: p_findings(m[1])),
     (rf"/t/{TID}/finding/([a-z_]{{1,40}})", lambda m, p: p_finding(m[1], m[2])),
@@ -3134,8 +3193,9 @@ class Handler(BaseHTTPRequestHandler):
             AUTH.audit("signout", user=LOCAL.sess, ip=self.client_address[0])
             self.set_cookie("", 0)
             return self.redirect("/login?m=out")
+        mt = re.fullmatch(rf"/t/{TID}/mail-threat/([0-9]{{1,9}})/(expect|unexpect)", u.path)
         try:
-            where = admin_post(u.path, f, self.client_address[0]) if re.match(r"/settings/(users|tenants)/", u.path) else post_route(u.path, f)
+            where = threat_post(mt[1], mt[2], mt[3], f, self.client_address[0]) if mt else admin_post(u.path, f, self.client_address[0]) if re.match(r"/settings/(users|tenants)/", u.path) else post_route(u.path, f)
         except Exception as ex:
             self.log_error("error on POST %s: %r", u.path, ex)
             where = note(False, f"Something went wrong: {ex}")

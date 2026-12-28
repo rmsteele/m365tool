@@ -303,8 +303,13 @@ It comes back after 15 minutes, or within a minute when a new threat appears. Pa
 email with High importance headers and a "HIGH ALERT:" subject; every High or Critical alert email is marked High importance.
 
     ../venv/bin/python mailrules.py list [all]
-    ../venv/bin/python mailrules.py resolve <id> <note>   # false positive
+    ../venv/bin/python mailrules.py expect <id> <note>    # same as the button
     ../venv/bin/python mailrules.py rescan
+
+**Mark as expected** (admins only, with a note, logged) silences one rule for everyone while it stays as approved. The
+approval keeps a fingerprint of the whole rule from the Exchange inventory. The alert opens again if the conditions,
+actions or targets change, a second rule gets the same name, or an audit record shows an edit after the approved state.
+A rule that is removed or turned off and later comes back needs a new approval. Tests: `tests/test_mailrules.py`.
 
 Microsoft delivers these audit records 30 minutes to several hours after the change, so "immediately" means the first
 collector pass after the record arrives.

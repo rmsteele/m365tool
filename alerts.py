@@ -99,7 +99,8 @@ def evaluate(conn, tid, min_sev):
                       o["first_seen"] if o else now, now))
     for key, o in old.items():
         if key not in current:
-            alert("resolved", {"key": key, "sev": o["sev"], "title": o["title"], "detail": "No longer found.",
+            alert("resolved", {"key": key, "sev": o["sev"], "title": o["title"], "detail": "No longer open: each one was removed, or an admin marked it as expected."
+                               if key == "mail_threats" else "No longer found.",
                                "link": o["link"], "evidence": []})
             conn.execute("DELETE FROM finding_state WHERE tenant_id=? AND key=?", (tid, key))
     conn.commit()
