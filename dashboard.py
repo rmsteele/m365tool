@@ -639,6 +639,11 @@ def p_findings(tid):
                 "Rule checks over the latest posture snapshot, sign-ins and audit log. Each links to the evidence.")
 
 
+AI_SENDS = ('What is sent is masked customer data: times, countries, counts, admin roles, licenses, MFA methods and security settings stay '
+            'readable. People, addresses, domains, IP addresses, IDs, and names the customer chose (policies, rules, files, groups, apps) '
+            'are replaced with placeholders first.')
+
+
 def ai_block(tid, key):
     import analyst
     c = analyst.conf()
@@ -651,8 +656,7 @@ def ai_block(tid, key):
     if not r:
         if c.get("AI_ENABLED") != "1":
             return (f'<div class="card"><b>AI analysis</b><p class="muted">Not switched on yet. It needs a Claude API key in '
-                    f'config/ai.env and AI_ENABLED=1. Names, email addresses, domains, IP addresses and object IDs are '
-                    f'replaced with placeholders before anything leaves this server.</p><p>{prev}</p></div>')
+                    f'config/ai.env and AI_ENABLED=1. ' + AI_SENDS + f'</p><p>{prev}</p></div>')
         return f'<div class="card"><b>AI analysis</b><p class="muted">No analysis yet. One is made when this finding raises an alert at or above {e(c.get("AI_MIN_SEVERITY"))}.</p><p>{prev}</p></div>'
     sent = a(f"{T}/finding/{key}/ai-sent", "What was sent ›")
     if r["status"] != "ok":
@@ -2036,6 +2040,8 @@ any attachments included, up to {EC.MAX_UPLOAD // 1048576} MB. You can also past
 <div id="ecstatus" class="msg" hidden></div>
 <p class="muted">Nothing in the email is opened, displayed or clicked. Attachments are scanned in an isolated process and
 deleted after scanning; the uploaded email is kept {e(c.get("EMAILCHECK_KEEP_DAYS") or "30")} days for re-checks and reporting.</p>
+<p class="muted">The AI step sends the email's text, sender and links to Claude, with the recipient's side masked. It is skipped when the
+email involves a customer whose AI analysis is off. Emails of customers that are not connected here are sent.</p>
 <p>{chips} <a href="/settings#emailcheck">Set up</a></p></div>'''
     rows = [(a(f"/email-check/{r[0]}", when(r[1])), vbadge(r[3]) if r[2] == "done" else
              ('<span class="sev Info">running</span>' if r[2] == "running" else '<span class="sev High">failed</span>'),
@@ -2106,6 +2112,9 @@ def p_ec_one(cid, params):
 <div class="vline">{vbadge(verdict)} <span class="sev {e(risk if risk != "None" else "okb")}">Risk: {e(risk)}</span>
 <span class="muted">Confidence: {e(conf_)}</span></div>
 <div class="vhead">{e(ai.get("headline") or "")}</div></div>''')
+    if r.get("ai_off"):
+        out.append(f'<div class="msg">AI was not used: {e(r["ai_off"])}. Nothing from this email was sent to Claude; the verdict above is the '
+                   f'rule-based estimate, and no customer reply was drafted.</div>')
     if r.get("ai_error"):
         out.append(f'<div class="msg bad">AI analysis did not run ({e(r["ai_error"])}); the verdict above is the rule-based estimate. '
                    f'Re-run the check once it is fixed.</div>')
@@ -2276,7 +2285,7 @@ def p_ec_sent(cid):
     return page(f"Sent to the AI for check {cid}", [("/", "All tenants"), ("/email-check", "Email check"),
                                                     (f"/email-check/{cid}", f"Check {cid}"), (None, "Sent to the AI")],
                 f"<p class=\"muted\">This is the exact text sent to the Claude API. user-N, domain-N, org-N, Recipient N and private-ip-N "
-                f"stand for the customer's details, which never left the VM.</p><pre>{e(s)}</pre>")
+                f"stand for the recipient's details. The sender, links and the rest of the message were sent as they are.</p><pre>{e(s)}</pre>")
 
 
 def ec_reply_eml(cid):
@@ -2620,8 +2629,9 @@ def p_set_tenant(tid, params):
                    '<li>Wait up to an hour for Exchange to apply it, then turn reading on here.</li></ol>')
                 + (btn(f"{T}/option", "Turn Exchange reading off", name="exchange", value="0") if t.get("exchange") else
                    btn(f"{T}/option", "Turn Exchange reading on", name="exchange", value="1")) + "</div>")
-        out += (f'<h2>AI analysis: {"on" if t.get("ai") else "off"}</h2><div class="card"><p>Sends new findings to Claude for an explanation. Names, addresses, domains, IP addresses and '
-                'IDs are replaced with placeholders first. Turn it on only if your agreement with this customer allows it.</p>'
+        out += (f'<h2>AI analysis: {"on" if t.get("ai") else "off"}</h2><div class="card"><p>Sends new findings to Claude for an explanation. ' + AI_SENDS +
+                ' Each finding page has a preview of the exact text.</p><p>Also lets <b>Email check</b> use Claude for this customer\'s emails: there the sender, links and '
+                'message text are sent as they are, and only the recipient\'s side is masked.</p><p>Turn it on only if your agreement with this customer allows it.</p>'
                 + (btn(f"{T}/option", "Turn AI analysis off", name="ai", value="0") if t.get("ai") else btn(f"{T}/option", "Turn AI analysis on", name="ai", value="1")) + "</div>")
         out += (f'<h2>Disconnect</h2><details class="card"><summary><b>Stop reading this tenant</b></summary><p>Collection stops on the next run. The data already here is kept. '
                 'To end the access itself, the customer deletes <b>m365tool reader</b> under Entra &gt; Enterprise applications.</p>' + btn(f"{T}/disconnect", "Disconnect") + "</details>")

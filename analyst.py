@@ -2,8 +2,11 @@
 """AI analyst: explains a finding and drafts the fix, using Claude.
 
 Privacy: before anything leaves the VM, identities are replaced with placeholders (user-1, ip-1, domain-1,
-"the tenant"). The model only ever sees the placeholders; the answer is mapped back here. The exact text sent
-is stored with each analysis so it can be audited.
+"the tenant"), and so is every name or text somebody at the customer typed: policies, rules, folders, files, sites,
+groups, apps that are not Microsoft's own. Audit record values are masked unless they are known to be harmless, so a
+new kind of value is hidden, not leaked. leaks() checks the finished text and stops the call if an identity is left.
+What does leave: times, countries, counts, results, roles, licenses, MFA methods, settings. The answer is mapped back
+here. The exact text sent is stored with each analysis so it can be audited.
 
 Config (config/ai.env on the encrypted disk):
   ANTHROPIC_API_KEY   a Claude Console API key (the service runs headless, so it needs a key)
@@ -57,7 +60,8 @@ OUTPUT_SCHEMA = {
 
 SYSTEM = """You are the security analyst inside an MSP's Microsoft 365 monitoring tool. You receive one finding \
 from a small-business tenant plus the evidence the tool collected (Entra ID sign-ins, unified audit log records, \
-posture data). Identities are replaced with placeholders such as user-1, ip-3, domain-1 and "the tenant"; use the \
+posture data). Identities and names the customer chose are replaced with placeholders such as user-1, ip-3, domain-1, policy-2, \
+rule-1, folder-1, app-1, text-4 and "the tenant" (you cannot see the real value, so say when it matters); use the \
 placeholders exactly as given so they can be mapped back.
 
 Judge the evidence, not the finding's title: say whether this is an attack, a misconfiguration, or expected \
@@ -85,10 +89,137 @@ def prepare(conn):
 
 
 # ---------------------------------------------------------------- pseudonymization
-EMAIL = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+EMAIL = re.compile(r"[A-Za-z0-9._%+'#&-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-IPV6 = re.compile(r"\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}\b")
+IPV6 = re.compile(r"(?<![\w:.])[0-9a-fA-F]{0,4}:[0-9a-fA-F:]*:[0-9a-fA-F:.]*[0-9a-fA-F:](?![\w:])")     # a candidate; _is_ip() decides
 GUID = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])")
+
+
+PUID = re.compile(r"(?<![0-9A-Za-z])[0-9A-F]{16}(?![0-9A-Za-z])")       # Microsoft's internal user number
+
+
+class Custom(str):
+    """Text somebody typed (a policy, rule, file or app name...): always sent as a placeholder of this kind."""
+    kind = "text"
+
+    def __new__(cls, value, kind="text"):
+        s = super().__new__(cls, value)
+        s.kind = kind
+        return s
+
+
+KNOWN_APPS = {a.lower() for a in (
+    "Office 365 Exchange Online", "Office365 Shell WCSS-Client", "Windows Sign In", "Azure Active Directory PowerShell",
+    "One Outlook Web", "Azure Portal", "Microsoft 365 Copilot extension", "Office Online Core SSO", "Office 365 SharePoint Online",
+    "OfficeHome", "Microsoft Teams Web Client", "SharePoint Online Web Client Extensibility", "Outlook Mobile", "My Signins",
+    "Microsoft Exchange REST API Based Powershell", "Microsoft Account Controls V2", "M365ChatClient", "Office 365 Management",
+    "SharePoint Framework Azure AD Helper", "My Profile", "Microsoft Partner Center", "Microsoft Device Registration Client",
+    "Microsoft Authentication Broker", "Microsoft 365 Admin portal", "App Home Pages", "Microsoft Office", "Microsoft Teams",
+    "Microsoft Azure CLI", "Microsoft Azure PowerShell", "Microsoft Graph Command Line Tools", "Microsoft Graph PowerShell",
+    "Microsoft Edge", "OneDrive SyncEngine", "OneDrive", "SharePoint", "Microsoft Outlook", "Microsoft App Access Panel",
+    "Microsoft Intune Company Portal", "Microsoft Graph", "Azure ESTS Service", "Office 365 Management APIs",
+    "Microsoft Exchange Online Protection", "Windows Azure Active Directory", "Microsoft Office 365 Portal", "Graph Explorer")}
+KNOWN_ROLES = {r.lower() for r in (
+    "Global Administrator", "Global Reader", "Exchange Administrator", "SharePoint Administrator", "Teams Administrator",
+    "User Administrator", "Helpdesk Administrator", "Security Administrator", "Security Reader", "Security Operator",
+    "Compliance Administrator", "Conditional Access Administrator", "Privileged Role Administrator", "Billing Administrator",
+    "Privileged Authentication Administrator", "Authentication Administrator", "Password Administrator", "Reports Reader",
+    "Application Administrator", "Cloud Application Administrator", "Groups Administrator", "License Administrator",
+    "Intune Administrator", "Service Support Administrator", "Directory Readers", "Directory Writers", "Guest Inviter",
+    "Hybrid Identity Administrator", "Domain Name Administrator", "Cloud Device Administrator", "Message Center Reader",
+    "TenantAdmins", "CompanyAdministrator")}
+KNOWN_WORDS = {"serviceprincipal", "user", "group", "application", "role", "device", "notagentic", "agentic", "other", "member",
+               "guest", "none", "null", "all", "success", "failure", "succeeded", "failed", "partiallysucceeded", "allprincipals",
+               "principal", "windowsazureactivedirectoryintegratedapp", "enabled", "disabled", "internal", "external"}
+KNOWN_FOLDERS = {"inbox", "deleted items", "junk email", "archive", "sent items", "drafts", "outbox", "rss feeds", "rss subscriptions",
+                 "conversation history", "notes", "journal", "sync issues", "recoverable items"}
+PLAIN = re.compile(r"(?i)(?:true|false|\d{1,6}|\$?null|\d{4}-\d\d-\d\d[T ][\d:.]+Z?)?")
+IDENTITY = re.compile(r"(?i)(?:smtp:)?(?:%s)|(?:[A-Za-z]{4,20}_)?(?:%s)" % (EMAIL.pattern, GUID.pattern))
+
+
+def person(v):
+    """An account as an address or ID (masked by the redactor); anything else is a name."""
+    v = v or ""
+    return v if not v or IDENTITY.fullmatch(v) else Custom(v, "user")
+
+
+def app(v):
+    return v if (v or "?").lower() in KNOWN_APPS | {"?"} else Custom(v, "app")
+
+
+def policy(v):
+    return v if re.fullmatch(r"Microsoft-managed: [A-Za-z0-9 ,-]{3,100}", v or "") else Custom(v or "", "policy")
+
+
+def folder(v):
+    v = re.split(r"[\\/:]", v or "")[-1].strip()
+    return v if v.lower() in KNOWN_FOLDERS else Custom(v, "folder")
+
+
+def rule_shape(name):
+    """What is odd about a rule's name, without the name."""
+    n = (name or "").strip()
+    return "empty" if not n else f"{len(n)} character(s), " + ("has letters" if re.search(r"[A-Za-z]", n) else
+                                                               "digits only" if n.isdigit() else "no letters")
+
+
+def safe(v, kind="text"):
+    """A value from an audit record: kept if harmless or an identity the redactor knows how to mask, else a placeholder."""
+    if v is None or isinstance(v, (bool, int, float)):
+        return v
+    if isinstance(v, dict):
+        return {(k if re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", str(k)) else Custom(str(k))): safe(x, kind) for k, x in v.items()}
+    if isinstance(v, list):
+        return [safe(x, kind) for x in v[:20]]
+    s = str(v).strip()
+    if s[:1] in "[{" and s:
+        try:
+            return safe(json.loads(s), kind)
+        except ValueError:
+            pass
+    s = s.strip('"')
+    if PLAIN.fullmatch(s) or IDENTITY.fullmatch(s) or Redactor._is_ip(s) or s.lower() in KNOWN_WORDS | KNOWN_ROLES | KNOWN_APPS:
+        return s
+    if PUID.fullmatch(s):
+        return Custom(s, "id")
+    parts = [p.strip() for p in re.split(r"[;,]", s) if p.strip()]
+    if len(parts) > 1 and all(IDENTITY.fullmatch(p) for p in parts):
+        return parts
+    return Custom(s, kind)
+
+
+def safe_prop(name, v):
+    """One named setting from an audit record."""
+    low = str(name or "").lower()
+    if low == "consentaction.permissions":            # "[[Id: .., ClientId: .., ConsentType: AllPrincipals, Scope: a b, ..]] => [..]"
+        return [[{"consent_type": t.strip(), "scope": s.strip()} for t, s in
+                 re.findall(r"ConsentType: ([A-Za-z]*), Scope: ([A-Za-z0-9_. :/-]*?)(?=,|\]|$)", side)
+                 if not EMAIL.search(s) and "://" not in s] for side in str(v or "").split("=>")]
+    if low == "movetofolder":
+        return folder(str(v or ""))
+    if low.endswith("containswords"):
+        import mailrules
+        words = str(v or "").lower()
+        return {"known_lure_words": [w for w in mailrules.LURE_WORDS if re.search(r"\b" + re.escape(w), words)], "other_text": Custom(str(v or ""))}
+    if low == "name":
+        return {"name": Custom(str(v or ""), "rule"), "name_shape": rule_shape(str(v or ""))}
+    if low in ("identity", "mailbox") and "\\" in str(v):
+        owner, _, rest = str(v).rpartition("\\")
+        return [person(owner.split("\\")[-1]), Custom(rest, "rule")]
+    return safe(v)
+
+
+def safe_sentence(s):
+    """Our own wording from mailrules.py, with the customer's names in it masked (they are quoted, or follow a verb)."""
+    s = re.sub(r"[\r\n]+", " ", s)
+    m = re.match(r"(forwards all mail to|forwards as attachment to|forwards to|redirects to|BCCs|adds recipient|copies to) (.*)$", s)
+    if m:
+        return [m[1]] + [person(p.strip()) for p in m[2].split(",") if p.strip()]
+    m = re.match(r'([^"]*)"(.*)"([^"]*)$', s)
+    if not m:
+        return s
+    kind = "rule" if "rule name" in m[1] else "folder"
+    return [m[1].strip(), folder(m[2]) if kind == "folder" else Custom(m[2], "rule"), m[3].strip()]
 
 
 class Redactor:
@@ -119,11 +250,17 @@ class Redactor:
             self.fwd[key] = f"{kind}-{self.n[kind]}"
         return self.fwd[key]
 
+    def custom(self, c):
+        s = str(c).strip()
+        return self._ph(c.kind, s) if s else ""
+
     def _domain_ph(self, addr):
         d = addr.split("@", 1)[1].lower() if "@" in addr else addr.lower()
         return self._ph("domain", d)
 
     def text(self, s):
+        if isinstance(s, Custom):
+            return self.custom(s)
         if not isinstance(s, str) or not s:
             return s
         def email(m):
@@ -135,6 +272,7 @@ class Redactor:
         s = IPV4.sub(lambda m: self._ph("ip", m.group(0)) if self._is_ip(m.group(0)) else m.group(0), s)
         s = IPV6.sub(lambda m: self._ph("ip", m.group(0).lower()) if self._is_ip(m.group(0)) else m.group(0), s)
         s = GUID.sub(lambda m: self._ph("id", m.group(0).lower()), s)
+        s = PUID.sub(lambda m: self._ph("id", m.group(0)), s)
         for d in self.domains:
             s = re.sub(r"(?<![\w-])" + re.escape(d) + r"(?![\w-])", self._ph("domain", d), s, flags=re.I)
         for label in self.labels:        # tenant prefix, e.g. contoso in contoso.sharepoint.com
@@ -175,7 +313,7 @@ class Redactor:
 
 def unredact(o, mapping):
     keys = sorted(mapping, key=len, reverse=True)
-    rx = re.compile("|".join(re.escape(k) + r"(?![\d])" for k in keys)) if keys else None
+    rx = re.compile(r"(?<![A-Za-z])(?:" + "|".join(re.escape(k) + r"(?![\d])" for k in keys) + ")") if keys else None
 
     def t(s):
         return rx.sub(lambda m: mapping[m.group(0)], s) if rx and isinstance(s, str) else s
@@ -192,16 +330,33 @@ def q(conn, sql, *a):
 
 
 def trim_event(raw):
-    """Keep the fields an analyst needs from an audit record."""
+    """Keep the fields an analyst needs from an audit record. Values are masked unless known to be harmless (safe())."""
     r = json.loads(raw)
-    keep = ("CreationTime", "Workload", "Operation", "UserId", "ClientIP", "ResultStatus", "ObjectId", "Parameters",
-            "ModifiedProperties", "Target", "Actor", "ExtendedProperties", "LogonType", "ClientInfoString",
-            "ExternalAccess", "SourceFileName", "SiteUrl", "TargetUserOrGroupName", "AppId")
-    return {k: r[k] for k in keep if k in r}
+    out = {k: r[k] for k in ("CreationTime", "Workload", "Operation") if k in r}
+    for k in ("ResultStatus", "LogonType", "ExternalAccess", "ClientIP", "ObjectId", "AppId"):
+        if k in r:
+            out[k] = safe(r[k])
+    if "UserId" in r:
+        out["UserId"] = person(r["UserId"])
+    for k, kind in (("SourceFileName", "file"), ("SiteUrl", "site"), ("TargetUserOrGroupName", "group")):
+        if r.get(k):
+            out[k] = safe(r[k], kind)
+    if r.get("ClientInfoString"):
+        m = re.match(r"Client=[A-Za-z.]{1,30}", str(r["ClientInfoString"]))
+        out["ClientInfoString"] = m[0] if m else Custom(str(r["ClientInfoString"]))
+    for k in ("Parameters", "ModifiedProperties", "ExtendedProperties"):
+        if isinstance(r.get(k), list):
+            out[k] = [{"Name": safe(p.get("Name")) if not re.fullmatch(r"[A-Za-z0-9_. -]{1,60}", str(p.get("Name"))) else p["Name"],
+                       **{f: safe_prop(p.get("Name"), p[f]) for f in ("Value", "NewValue", "OldValue") if f in p}}
+                      for p in r[k] if isinstance(p, dict)]
+    for k in ("Target", "Actor"):
+        if isinstance(r.get(k), list):
+            out[k] = [{"ID": safe(p.get("ID"), "name"), "Type": safe(p.get("Type"))} for p in r[k] if isinstance(p, dict)]
+    return out
 
 
 def signin_summary(conn, tid, where, args, since):
-    rows = q(conn, f"SELECT upn, country, city, ip, app, client_app, error_code, failure_reason, ca_status, risk_level, created "
+    rows = q(conn, f"SELECT upn, country, ip, app, client_app, error_code, failure_reason, ca_status, risk_level, created "
                    f"FROM signins WHERE tenant_id=? AND created>=? AND {where} ORDER BY created DESC", tid, since, *args)
     by_user = collections.defaultdict(lambda: {"total": 0, "failed": 0, "succeeded": 0, "countries": collections.Counter(),
                                                 "ips": set(), "client_apps": collections.Counter(), "apps": collections.Counter(),
@@ -213,18 +368,18 @@ def signin_summary(conn, tid, where, args, since):
         u["countries"][r["country"] or "?"] += 1
         u["ips"].add(r["ip"])
         u["client_apps"][r["client_app"] or "?"] += 1
-        u["apps"][r["app"] or "?"] += 1
+        u["apps"][app(r["app"])] += 1
         if r["error_code"]:
             u["failure_reasons"][r["failure_reason"] or str(r["error_code"])] += 1
         u["first"] = r["created"]
         u["last"] = u["last"] or r["created"]
     out = []
     for upn, u in sorted(by_user.items(), key=lambda x: -x[1]["total"])[:10]:
-        out.append({"account": upn, "sign_ins": u["total"], "failed": u["failed"], "succeeded": u["succeeded"],
+        out.append({"account": person(upn), "sign_ins": u["total"], "failed": u["failed"], "succeeded": u["succeeded"],
                     "distinct_ips": len(u["ips"]), "countries": dict(u["countries"].most_common(10)),
                     "client_apps": dict(u["client_apps"]), "apps": dict(u["apps"].most_common(5)),
                     "failure_reasons": dict(u["failure_reasons"].most_common(5)), "first": u["first"], "last": u["last"]})
-    successes = [dict(r) for r in rows if not r["error_code"]][:15]
+    successes = [{**dict(r), "upn": person(r["upn"]), "app": app(r["app"])} for r in rows if not r["error_code"]][:15]
     return {"per_account": out, "recent_successful_sign_ins": successes}
 
 
@@ -234,9 +389,9 @@ def account_context(p, upns):
     for upn in upns:
         u = users.get((upn or "").lower())
         if not u:
-            out.append({"account": upn, "note": "not a user in the directory snapshot"})
+            out.append({"account": person(upn), "note": "not a user in the directory snapshot"})
             continue
-        out.append({"account": upn, "enabled": u.get("accountEnabled"), "type": u.get("userType"),
+        out.append({"account": person(upn), "enabled": u.get("accountEnabled"), "type": u.get("userType"),
                     "licensed": u["_licensed"], "licenses": u["_skus"], "admin_roles": u["_roles"],
                     "mfa_registered": u["_mfa_ok"], "mfa_methods": u["_mfa"].get("methodsRegistered"),
                     "last_successful_sign_in": u["_last"]})
@@ -248,11 +403,17 @@ def evidence_pack(conn, tid, f):
     p = F.posture(tid)
     since7 = (utcnow() - dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S")
     since24 = (utcnow() - dt.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S")
-    ca = [{"name": x.get("displayName"), "state": x.get("state"),
+    def applies(x):
+        w = (x.get("conditions") or {}).get("users") or {}
+        return ("all users" if "All" in (w.get("includeUsers") or []) else f'{len(w["includeRoles"])} admin role(s)' if w.get("includeRoles")
+                else "some users or groups") + (", with exclusions" if any(w.get(k) for k in ("excludeUsers", "excludeGroups", "excludeRoles")) else "")
+    ca = [{"name": policy(x.get("displayName")), "applies_to": applies(x), "state": x.get("state"),
            "grant": (x.get("grantControls") or {}).get("builtInControls"),
            "client_app_types": ((x.get("conditions") or {}).get("clientAppTypes"))} for x in p["ca"]]
     sd = p["security_defaults"]
-    base = {"finding": {"rule": f["key"], "title": f["title"], "detail": f["detail"], "tool_severity": f["sev"]},
+    # some details list rule names, Sophos wording or error text line by line: only our own first line goes along
+    detail = "" if f["key"] == "sophos_copy" else f["detail"].split("\n")[0]
+    base = {"finding": {"rule": f["key"], "title": f["title"], "detail": detail, "tool_severity": f["sev"]},
             "tenant_context": {"active_licensed_users": len(F.user_filter(p, "active")),
                                "conditional_access_policies": ca,
                                "security_defaults_on": bool(sd.get("isEnabled")) if isinstance(sd, dict) else None,
@@ -283,9 +444,11 @@ def evidence_pack(conn, tid, f):
         base["accounts"] = account_context(p, f["evidence"][:25])
     elif k == "mail_threats":
         rows = conn.execute("SELECT * FROM mail_threats WHERE tenant_id=? AND status='open' ORDER BY id LIMIT 20", (tid,)).fetchall()
-        base["mail_threats"] = [{"type": r["kind"], "mailbox": r["mailbox"], "rule_name": r["rule_name"],
-                                 "why_flagged": json.loads(r["reasons"] or "[]"), "actions": json.loads(r["actions"] or "[]"),
-                                 "outside_addresses": json.loads(r["external"] or "[]"), "changed_by": r["actor"],
+        base["mail_threats"] = [{"type": r["kind"], "mailbox": "(all mailboxes)" if r["mailbox"] == "(all mailboxes)" else person(r["mailbox"]),
+                                 "rule_name": Custom(r["rule_name"] or "", "rule"), "rule_name_shape": rule_shape(r["rule_name"]),
+                                 "why_flagged": [safe_sentence(x) for x in json.loads(r["reasons"] or "[]")],
+                                 "actions": [safe_sentence(x) for x in json.loads(r["actions"] or "[]")],
+                                 "outside_addresses": [person(x) for x in json.loads(r["external"] or "[]")], "changed_by": person(r["actor"]),
                                  "client_ip": r["client_ip"], "first_seen": r["first_seen"], "last_change": r["last_seen"]}
                                 for r in rows]
         base["accounts"] = account_context(p, sorted({r["mailbox"] for r in rows} | {r["actor"] for r in rows if r["actor"]}))
@@ -314,6 +477,22 @@ def build_redactor(conn, tid):
     people = [(u.get("userPrincipalName"), u.get("mail"), u.get("displayName")) for u in p["users"]]
     name = org.get("displayName")
     return Redactor(name, domains, people)
+
+
+def leaks(text, red):
+    """Last check before sending: the kinds of identity still readable in the text. Anything found stops the call."""
+    low, found = text.lower(), []
+    if any(not re.fullmatch(r"(?:smtp:|sip:|mailto:)?user-\d+@domain-\d+", m) for m in re.findall(r"[^\s\"',;<>()\[\]]+@[^\s\"',;<>()\[\]]+", low)):
+        found.append("email address")
+    if GUID.search(text) or PUID.search(text):
+        found.append("ID")
+    if any(red._is_ip(m) for m in IPV4.findall(text) + IPV6.findall(text)):
+        found.append("IP address")
+    if any(re.search(r"(?<![\w-])" + re.escape(d) + r"(?![\w-])", low) for d in red.domains):
+        found.append("domain")
+    if any(" " in n and n.lower() in low for n in red.names) or (red.tenant_name and red.tenant_name.lower() in low):
+        found.append("name")
+    return found
 
 
 def fingerprint(f):
@@ -398,6 +577,9 @@ def analyze(conn, tid, key, force=False):
         log.warning("%s: daily AI call cap reached", key)
         return None
     try:
+        left = leaks(text, red)
+        if left:
+            raise RuntimeError("Not sent: the text still held a real " + ", ".join(left) + ". This is a bug in the masking; nothing left this server.")
         out, tin, tout, cost, model = call_claude(c, text)
         cur = conn.execute("INSERT INTO ai_analyses (tenant_id, key, fingerprint, created, model, status, sent, output, mapping, "
                            "input_tokens, output_tokens, cost_usd) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",

@@ -15,7 +15,7 @@ MSP-first Microsoft 365 security monitoring: collect each tenant's audit log, si
 | `emailcheck.py` | Email check: a suspicious email (.eml, .msg or pasted headers + text) checked for malware, phishing and spam; report, block-list commands, reporting steps, customer reply and Outlook drafts |
 | `auth.py`, `users.py` | Microsoft sign-in, sessions, first-run setup, the user list and audit log |
 | `onboard.py` | Connect a customer tenant, read-only |
-| `tests/` | Access and onboarding tests |
+| `tests/` | `test_access.py`: sign-in, users, onboarding. `test_masking.py`: planted secrets must never reach the AI |
 | `version.py` | Version and build number (`python3 version.py stamp` on every deploy) |
 | `icons.py`, `static/` | Icon pack: app icon, line icons for menus and tabs, PNG and .ico files, The Steele Group logo |
 | `tools/make_icons.py` | Redraws the PNG and .ico files from `icons.py` (run on a Windows PC; uses Edge) |
@@ -73,7 +73,9 @@ Pipeline (background job, usually 30-60 s; the AI verdict is most of it. A free 
    time-of-click, Proofpoint and simple redirect wrappers are unwrapped first.
 4. AI verdict (Claude, same `config/ai.env` as the analyst). The recipient side is pseudonymized before sending:
    addresses and names in To/Cc/Delivered-To, the reporter, the technician's mailbox, every user and alias of a matching
-   tenant, the tenant's domains and name, private IPs. Sender, links and public IPs stay real. The exact text sent is
+   tenant, the tenant's domains and name, private IPs. Sender, links, message text and public IPs stay real. The step is
+   skipped (`ai_refusal`) when the email involves a connected customer whose AI analysis is off, or shows no address to tell
+   whose it is while there is such a customer; the rule-based verdict is used. Customers not connected here are not covered. The exact text sent is
    stored and linked from the report.
 5. Report page: verdict, evidence, a customer reply (editable) with "Create Outlook draft" (Graph, delegated
    Mail.ReadWrite on the m365tool mail app; becomes a reply in the customer's thread when their forward is in the
@@ -299,9 +301,12 @@ Explains a finding and drafts the fix with Claude (`claude-opus-5-5` by default,
 server-side refusal fallback). It runs from the alert engine for new, escalated or new-activity alerts at or
 above `AI_MIN_SEVERITY`, and once per unchanged finding (the evidence fingerprint must change to re-run).
 
-**Privacy.** Before anything leaves the VM, every email address, user principal name, display name, verified
-domain, tenant name and prefix, IP address and object ID is replaced with a placeholder (`user-3@domain-1`,
-`ip-7`, `id-2`, "the tenant"). The answer is mapped back on the VM. The exact text sent is stored with each
+**Privacy.** What leaves is masked customer data, not "no customer data". Replaced with placeholders (`user-3@domain-1`,
+`ip-7`, `policy-1`, "the tenant"): every email address, user principal name, display name, verified domain, tenant name and
+prefix, IP address, object ID and internal user number, and every name or text the customer chose (policies, rules, folders,
+files, sites, groups, apps other than Microsoft's own). Audit record values are masked unless `safe()` knows them to be harmless,
+so an unknown kind of value is hidden. Still readable: times, countries, counts, results, admin roles, licenses, MFA methods,
+settings. `leaks()` checks the finished text and refuses to send it if an identity is left. The answer is mapped back on the VM. The exact text sent is stored with each
 analysis and shown on the dashboard ("What was sent"); "See exactly what would be sent" previews it before any key exists.
 
 **Setup.** Needs the official `anthropic` Python package and a Claude Console API key in `config/ai.env`

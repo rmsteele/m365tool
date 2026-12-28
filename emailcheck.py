@@ -1202,6 +1202,43 @@ def conf():
     return ST.load()
 
 
+def _strings(o):
+    if isinstance(o, str):
+        yield o
+    elif isinstance(o, dict):
+        for v in o.values():
+            yield from _strings(v)
+    elif isinstance(o, (list, tuple)):
+        for v in o:
+            yield from _strings(v)
+
+
+def ai_refusal(content, addresses):
+    """Why this email must not go to the AI, or None. A connected customer with AI analysis off (or disconnected, or not
+    started) is recognized by any of its domains or its name anywhere in the email. An email with no address to tell
+    whose it is counts as theirs too, as long as there is such a customer."""
+    from m365lib import ai_allowed, customer_tenants
+    off = {}
+    for d, tid in tenants_by_domain().items():
+        if not ai_allowed(tid):
+            off.setdefault(tid, set()).add(d)
+    custs = customer_tenants()
+    for tid, t in custs.items():
+        if not ai_allowed(tid):
+            off.setdefault(tid, set()).update(x.lower() for x in (t.get("domains") or []) + [t.get("domain") or "", t.get("name") or ""])
+    if not off:
+        return None
+    text = urllib.parse.unquote("\n".join(_strings(content))).lower()
+    for tid, words in off.items():
+        if any(len(w) >= 4 and re.search(r"(?<![a-z0-9-])" + re.escape(w) + r"(?![a-z0-9-])", text) for w in words):
+            return (f"this email involves {custs.get(tid, {}).get('name') or min(words, key=len)}, and AI analysis is off for them "
+                    "(Settings > Tenants)")
+    if not any("@" in (a or "") for a in addresses):
+        return ("the email does not show whose it is, and AI analysis is off for at least one customer. Check it again with the "
+                "customer's address under Reply to")
+    return None
+
+
 def new_check(raw, filename, reply_to="", mode="auto"):
     conn = db()
     prepare(conn)
@@ -1395,6 +1432,11 @@ def _run(cid, filename, reply_to, mode):
     # AI
     stage(cid, "AI analysis")
     protect = Protect(protected, people)
+    r["ai_off"] = ai_refusal([st, r["reply_to"], filename or ""],
+                             [a for _, a in rcpt] + ([wrapper_from[1]] if wrapper_from else []) + [r["reply_to"]])
+    if r["ai_off"]:
+        r["customer_email"] = customer_email(r, c)
+        return r
     try:
         text = compose_ai(r, protect)
         r["_ai_sent"] = text
