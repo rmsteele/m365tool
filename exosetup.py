@@ -27,7 +27,9 @@ SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools", "exo_
 REDIRECT_URI = "http://localhost:8443/settings/tenants/setup-callback"
 RESOURCE = "00000002-0000-0ff1-ce00-000000000000"             # Office 365 Exchange Online
 PERMISSION = "ab4f2b77-0b06-4fc1-a9de-02113fc2ab7c"           # Exchange.Manage, delegated
-SCOPE = "openid profile https://outlook.office365.com/Exchange.Manage"
+# .default = the permissions in the app's registration. Asking for ".../Exchange.Manage" by name fails with AADSTS650053:
+# Entra looks for it on Microsoft Graph instead of on Exchange.
+SCOPE = "openid profile https://outlook.office365.com/.default"
 TIMEOUT = 20 * 60
 _pending, _jobs, _lock = {}, {}, threading.Lock()             # sign-ins in progress and runs: memory only
 

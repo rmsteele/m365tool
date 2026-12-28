@@ -68,7 +68,7 @@ class Wizard(Base):
 
     def test_success(self):
         q = self.go()
-        self.assertNotIn("offline_access", q["scope"])
+        self.assertEqual(q["scope"], "openid profile https://outlook.office365.com/.default")     # no offline_access
         self.assertEqual(q["code_challenge_method"], "S256")
         self.back()
         self.assertTrue(self.ran() and self.on())
