@@ -267,7 +267,7 @@ Hourly (`m365tool-exo.timer`), read-only, app-only with the tenant's existing m3
 (`powershell` package from packages.microsoft.com) and Microsoft's `ExchangeOnlineManagement` module installed for
 the `deploy` user. It reads every mailbox's forwarding, every inbox rule with `Get-InboxRule -IncludeHidden` (and marks
 the hidden ones), mail flow rules, the outbound spam policy's auto-forwarding mode and remote domain auto-forward
-settings. The result is the snapshot kind `exo`. `mailrules.inventory()` then flags suspicious rules that exist now (also
+settings. A read that takes over 10 minutes is stopped and tried once more. The result is the snapshot kind `exo`. `mailrules.inventory()` then flags suspicious rules that exist now (also
 ones made before m365tool was collecting, and hidden rules) and resolves open threats that are gone. A mailbox that could
 not be read is never taken as "rule removed".
 

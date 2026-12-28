@@ -16,6 +16,7 @@ from m365lib import ROOT, db, iso, load_tenants, utcnow
 
 log = logging.getLogger("exo")
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exo_inventory.ps1")
+READ_LIMIT = 600       # seconds for one tenant; normal reads take 1 to 3 minutes. A stalled one is stopped and tried once more.
 
 
 def initial_domain(conn, tid):
@@ -35,9 +36,16 @@ def inventory(conn, t):
         raise RuntimeError("no organization snapshot yet (the collector takes one hourly)")
     started = time.time()
     env = {**os.environ, "NO_COLOR": "1", "POWERSHELL_TELEMETRY_OPTOUT": "1", "TZ": "UTC"}   # Exchange reads dates as local time
-    p = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", SCRIPT, "-AppId", t["client_id"],
-                        "-Organization", org, "-CertFile", t["crt"], "-KeyFile", t["key"]],
-                       capture_output=True, text=True, timeout=1800, env=env)
+    cmd = ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", SCRIPT, "-AppId", t["client_id"],
+           "-Organization", org, "-CertFile", t["crt"], "-KeyFile", t["key"]]
+    for attempt in (1, 2):
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=READ_LIMIT, env=env)
+            break
+        except subprocess.TimeoutExpired:
+            if attempt == 2:
+                raise RuntimeError(f"Exchange did not answer within {READ_LIMIT // 60} minutes, twice. It is tried again next hour.") from None
+            log.warning("tenant %s: Exchange did not answer within %d minutes; trying once more", tid[:8], READ_LIMIT // 60)
     out = p.stdout.strip().splitlines()
     data = None
     for line in reversed(out):
