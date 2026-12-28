@@ -215,8 +215,11 @@ def findings(tid):
             f"{T}/mail-threats", [mailrules.describe(t) for t in mt])
     consent = event_ids(EVENT_RULES["consent"])
     if consent:
+        rid = customer_tenants().get(tid, {}).get("client_id")       # still counted: a change to our own app matters too
+        ours = len(event_ids(EVENT_RULES["consent"] + " AND raw LIKE ?", f"%{rid}%")) if rid else 0
         add("consent", "Medium", f"{len(consent)} app consent grant(s) in 7 days",
-            "Check that each app is one you expect.", url(f"{T}/events", ops="consent"), consent)
+            "Check that each app is one you expect." + (f" {ours} of them: this tool's own reader app." if ours else ""),
+            url(f"{T}/events", ops="consent"), consent)
     roles = event_ids(EVENT_RULES["role_changes"])
     if roles:
         add("role_changes", "High", f"{len(roles)} admin role assignment(s) in 7 days",
@@ -232,7 +235,10 @@ def findings(tid):
             f"{T}/score")
     spare = [(s["skuPartNumber"], (s.get("prepaidUnits") or {}).get("enabled", 0) - s.get("consumedUnits", 0))
              for s in p["skus"].values()]
-    spare = [(k, v) for k, v in spare if v > 0 and (k or "").upper() not in {"FLOW_FREE", "WINDOWS_STORE", "POWER_BI_STANDARD"}]
+    # free products come in blocks of 10,000 or more; nobody pays for those
+    free = {"FLOW_FREE", "WINDOWS_STORE", "POWER_BI_STANDARD", "NONPROFIT_PORTAL"} | {
+        s["skuPartNumber"] for s in p["skus"].values() if (s.get("prepaidUnits") or {}).get("enabled", 0) >= 10000}
+    spare = [(k, v) for k, v in spare if v > 0 and k not in free and not (k or "").upper().endswith("_VIRAL")]
     if spare:
         add("spare_licenses", "Info", f"{sum(v for _, v in spare)} paid license(s) unassigned",
             ", ".join(f"{k} ({v})" for k, v in spare), f"{T}/licenses")

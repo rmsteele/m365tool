@@ -313,10 +313,11 @@ class Redactor:
 
 def unredact(o, mapping):
     keys = sorted(mapping, key=len, reverse=True)
-    rx = re.compile(r"(?<![A-Za-z])(?:" + "|".join(re.escape(k) + r"(?![\d])" for k in keys) + ")") if keys else None
+    rx = re.compile(r"(?<![A-Za-z])(?:" + "|".join(re.escape(k) + r"(?![\d])" for k in keys) + ")", re.I) if keys else None     # "Policy-1" at the start of a sentence too
+    low = {k.lower(): v for k, v in mapping.items()}
 
     def t(s):
-        return rx.sub(lambda m: mapping[m.group(0)], s) if rx and isinstance(s, str) else s
+        return rx.sub(lambda m: low[m.group(0).lower()], s) if rx and isinstance(s, str) else s
     if isinstance(o, dict):
         return {k: unredact(v, mapping) for k, v in o.items()}
     if isinstance(o, list):

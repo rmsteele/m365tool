@@ -123,6 +123,20 @@ class Findings(unittest.TestCase):
         ph = next(v for k, v in red.fwd.items() if k == ("rule", "Merger rule"))
         self.assertEqual(N.unredact({"a": f"Delete {ph}; profile-1 stays."}, red.reverse_map())["a"], "Delete Merger rule; profile-1 stays.")
 
+    def test_capital_placeholder_and_free_licenses(self):
+        self.assertEqual(N.unredact("Policy-1 and policy-10", {"policy-1": "Mover"}), "Mover and policy-10")
+        put = lambda skus: self.c.execute("UPDATE snapshots SET data=?, taken=? WHERE tenant_id=? AND kind='skus'", (json.dumps(skus), NOW + str(len(skus)), CUST))
+        sku = lambda n, have, used: {"skuId": n, "skuPartNumber": n, "prepaidUnits": {"enabled": have}, "consumedUnits": used}
+        before = self.c.execute("SELECT data FROM snapshots WHERE tenant_id=? AND kind='skus'", (CUST,)).fetchone()[0]
+        self.addCleanup(put, json.loads(before))
+        put([sku("SPB", 52, 50), sku("POWERAPPS_VIRAL", 10000, 0), sku("NONPROFIT_PORTAL", 25, 12), sku("SOMETHING_FREE", 1000000, 0)])
+        self.assertEqual([f["title"] for f in F.findings(CUST) if f["key"] == "spare_licenses"], ["2 paid license(s) unassigned"])
+
+    def test_own_reader_app_is_named(self):
+        O.save(CUST, state="active", client_id=OBJ, ai=False, premium=True)
+        self.addCleanup(lambda: O.save(CUST, client_id="x"))
+        self.assertIn("1 of them", next(f["detail"] for f in F.findings(CUST) if f["key"] == "consent"))
+
     def test_a_leak_stops_the_call(self):
         O.save(CUST, state="active", client_id=OBJ, ai=True, premium=True)
         red = N.build_redactor(self.c, CUST)
