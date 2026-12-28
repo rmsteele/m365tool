@@ -2510,7 +2510,7 @@ def ec_upload(handler, n):
 
 
 # ---------------------------------------------------------------- Settings > Users and Settings > Tenants (admins only)
-import onboard as OB, users as US
+import exosetup as XS, onboard as OB, users as US
 from m365lib import ai_allowed, customer_tenants
 
 SET = "/settings"
@@ -2611,8 +2611,9 @@ def p_set_tenants(params):
                 f'<label for="who">Customer\'s domain or tenant ID</label><input type="text" id="who" name="who" placeholder="contoso.com" maxlength="253">'
                 f'<button class="btn" type="submit">Next</button></form><p class="muted">Nothing is collected until you check the connection and click Start. '
                 f'Have the customer\'s written agreement first: m365tool will hold their sign-in and audit logs.</p></div>')
-    out += reader_setup()
-    return page("Tenants", crumbs, out, "Every tenant m365tool reads. It never changes a tenant's users, settings or policies. Alert emails and Outlook drafts use only the mailbox connected under General.")
+    out += reader_setup() + setup_app_section()
+    return page("Tenants", crumbs, out, "Every tenant m365tool reads. It never changes a tenant's users, settings or policies; the one exception is the Exchange setup button, which an admin of that tenant signs in for. Alert emails and Outlook drafts use only the mailbox connected under General.",
+                refresh=4 if own and exo_running(own) else None)
 
 
 def ST_primary():
@@ -2646,6 +2647,76 @@ Some tenants block unverified apps for ordinary users, but a Global Administrato
             f'and refuses to connect if the app holds any other permission or an admin role.</p></details>')
 
 
+EXO_CHANGES = """<ul><li>Registers m365tool's read-only app in Exchange.</li>
+<li>Creates one custom role, <b>m365tool Inbox Rule Reader</b>, that can only read inbox rules.</li>
+<li>Gives the app that role plus Microsoft's <b>View-Only Recipients</b> and <b>View-Only Configuration</b>.</li></ul>
+<p>Nothing else is changed: no mailbox, user, rule or policy.</p>"""
+
+
+def exo_run_box(tid):
+    """Progress or result of the last setup run for this tenant (kept in memory until the dashboard restarts)."""
+    j = XS.job(tid)
+    if not j:
+        return ""
+    steps = "".join(f"<li>{e(s)}</li>" for s in j["lines"])
+    steps = f"<ul>{steps}</ul>" if steps else ""
+    if j["state"] == "running":
+        return (f'<div class="card"><b>{"Checking" if j["check"] else "Setting up"}…</b> {int(_time.time() - j["started"])}s so far. This takes a few minutes and '
+                f'keeps going if you leave this page. It refreshes by itself.{steps}</div>')
+    if j["error"]:
+        return f'<div class="msg bad">Exchange {"check" if j["check"] else "setup"} did not finish: {e(j["error"])}</div>' + (f'<div class="card">{steps}</div>' if steps else "")
+    return (f'<div class="msg ok">{"The sign-in works. Nothing was changed." if j["check"] else "Exchange reading is set up and on."}</div><div class="card">{steps}'
+            + ("" if j["check"] else "<p>Exchange can take up to an hour to apply the roles. Reading starts by itself with the hourly run after that.</p>"
+               "<p>The setup app is no longer needed in this tenant. To remove it, their admin opens Entra &gt; Enterprise applications &gt; "
+               "<b>m365tool setup</b> &gt; Properties &gt; Delete. Leave <b>m365tool reader</b>.</p>") + "</div>")
+
+
+def exo_running(tid):
+    return (XS.job(tid) or {}).get("state") == "running"
+
+
+def setup_app_section():
+    cid, own = XS.app_id(), ST_primary()
+    form = (f'<form class="set" method="post" action="{SET}/tenants/setup-app">{hidden()}<label for="scid">Application (client) ID</label>'
+            f'<input type="text" id="scid" name="cid" value="{e(cid)}" placeholder="00000000-0000-0000-0000-000000000000">'
+            f'<button class="btn{" sec" if cid else ""}" type="submit">Save</button></form>')
+    steps = f"""<p>This separate app is used once per customer, to give the read-only app its Exchange roles. It works only while an admin of that
+customer is signed in for it, and m365tool keeps no sign-in afterwards.</p><ol>
+<li>Entra admin center &gt; <b>App registrations</b> &gt; <b>New registration</b>. Name: <code>m365tool setup</code>. Supported account types:
+<b>Multiple Entra ID tenants</b>.</li>
+<li>Redirect URI: platform <b>Public client/native (mobile &amp; desktop)</b>, not Web. Paste this and click <b>Register</b>.{copy_block("suri", XS.REDIRECT_URI)}</li>
+<li><b>Manifest</b> &gt; Microsoft Graph App Manifest: replace the whole <code>requiredResourceAccess</code> value with this, then <b>Save</b>.
+It is one permission: Office 365 Exchange Online, delegated <code>Exchange.Manage</code>.{copy_block("srra", XS.manifest(), nowrap=True)}</li>
+<li><b>Overview</b>: copy the <b>Application (client) ID</b> into this box and Save. No certificate or secret is needed.</li></ol>{form}"""
+    test = ""
+    if cid and own:
+        test = ('<div class="card"><p><b>Test it on your own tenant.</b> Sign in with your Global Administrator account. It signs in to Exchange, looks, and changes nothing.</p>'
+                + ("" if exo_running(own) else btn(f"{SET}/tenants/setup-test", "Test the sign-in")) + f"</div>{exo_run_box(own)}")
+    return (f'<h2>Exchange setup app {"(set up)" if cid else "(once)"}</h2><details class="card"{"" if cid else " open"}><summary><b>'
+            f'{"Show the setup steps" if cid else "Steps, about 5 minutes"}</b></summary>{steps}</details>{test}')
+
+
+def exo_card(tid, t, T):
+    on, ready = t.get("exchange"), bool(XS.app_id())
+    snap_ = q1("SELECT ok FROM snapshots WHERE tenant_id=? AND kind='exo'", tid) if q1("SELECT 1 FROM sqlite_master WHERE name='snapshots'") else None
+    out = (f'<h2>Exchange reading: {"on" if on else "off"}</h2>{exo_run_box(tid)}<div class="card"><p>Adds inbox rules, forwarding, mail flow rules and Find email.'
+           + (" " + ('<span class="sev okb">Working</span>' if snap_ else '<span class="sev Medium">Not reading yet</span> The last hourly run could not read Exchange, or it has not run yet. '
+                     'New roles take up to an hour; if it stays this way, run the setup.') if on else "") + "</p>")
+    if exo_running(tid):
+        return out + "</div>"
+    if not (on and snap_):
+        cmd = (f"pwsh /srv/m365tool/app/tools/exo_grant_readonly.ps1 -AppId {t['client_id']} -ServicePrincipalId {t.get('sp_id')} -Organization {t.get('initial')}")
+        out += (f'<p><b>What the setup changes in this tenant, once:</b></p>{EXO_CHANGES}'
+                + (btn(f"{T}/exo-setup", "Set up Exchange reading", "") + '<p class="muted">Opens Microsoft\'s sign-in. Sign in as a <b>Global Administrator of this customer</b>, not your own. '
+                   'Microsoft asks to approve <b>m365tool setup</b>: leave "Consent on behalf of your organization" unticked, so it works for that admin only.</p>' if ready else
+                   f'<p>To do this with one button, first {a(f"{SET}/tenants", "make the Exchange setup app")} (once).</p>')
+                + f'<details><summary><b>Or run the script by hand</b></summary><ol><li>On the server, signed in as <code>deploy</code>, run this. It prints a code; the customer\'s admin enters it at '
+                f'microsoft.com/devicelogin.{copy_block("exo", cmd)}If Microsoft refuses with error 53003, the customer blocks device codes. Leave that policy on: use the button, or copy the script '
+                'to a Windows PC with the Exchange Online module and add <code>-Browser</code>.</li><li>Then turn reading on here. Exchange can take up to an hour to apply it.</li></ol></details>')
+    return out + (btn(f"{T}/option", "Turn Exchange reading off", name="exchange", value="0") if on else
+                  btn(f"{T}/option", "Turn on without setup", name="exchange", value="1")) + "</div>"
+
+
 def p_set_tenant(tid, params):
     t = customer_tenants().get(tid)
     if not t:
@@ -2664,14 +2735,7 @@ def p_set_tenant(tid, params):
         out += (f'<div class="card"><span class="sev okb">Connected</span> since {when(t.get("started"))} UTC. {a(f"/t/{tid}", "Open the tenant ›")} '
                 f'<span class="muted">The first data shows up within about 15 minutes of starting.</span></div>{facts if chk else ""}')
         out += btn(f"{T}/check", "Check the connection again")
-        cmd = (f"pwsh /srv/m365tool/app/tools/exo_grant_readonly.ps1 -AppId {t['client_id']} -ServicePrincipalId {t.get('sp_id')} -Organization {t.get('initial')}")
-        out += (f'<h2>Exchange reading: {"on" if t.get("exchange") else "off"}</h2><div class="card"><p>Adds inbox rules, forwarding, mail flow rules and Find email. '
-                f'The customer\'s Exchange or Global Administrator gives the app read-only Exchange roles once.</p>'
-                + ("" if t.get("exchange") else f'<ol><li>On the server, signed in as <code>deploy</code>, run this. It prints a code; the customer\'s admin enters it at microsoft.com/devicelogin.{copy_block("exo", cmd)}'
-                   'If Microsoft refuses with error 53003, the customer blocks device codes. Leave that policy on: copy the script to a Windows PC with the Exchange Online module and add <code>-Browser</code>.</li>'
-                   '<li>Wait up to an hour for Exchange to apply it, then turn reading on here.</li></ol>')
-                + (btn(f"{T}/option", "Turn Exchange reading off", name="exchange", value="0") if t.get("exchange") else
-                   btn(f"{T}/option", "Turn Exchange reading on", name="exchange", value="1")) + "</div>")
+        out += exo_card(tid, t, T)
         out += (f'<h2>AI analysis: {"on" if t.get("ai") else "off"}</h2><div class="card"><p>Sends new findings to Claude for an explanation. ' + AI_SENDS +
                 ' Each finding page has a preview of the exact text.</p><p>Also lets <b>Email check</b> use Claude for this customer\'s emails: there the sender, links and '
                 'message text are sent as they are, and only the recipient\'s side is masked.</p><p>Turn it on only if your agreement with this customer allows it.</p>'
@@ -2694,7 +2758,7 @@ def p_set_tenant(tid, params):
         if t["state"] == "pending":
             out += btn(f"{T}/forget", "Remove from the list")
     return page(name, [("/", "All tenants"), (SET, "Settings"), (f"{SET}/tenants", "Tenants"), (None, name)], out,
-                f'<span class="sev {c}">{lab}</span>')
+                f'<span class="sev {c}">{lab}</span>', refresh=4 if exo_running(tid) else None)
 
 
 def admin_post(path, f, ip):
@@ -2725,11 +2789,19 @@ def admin_post(path, f, ip):
             cid = OB.save_reader(f.get("cid", ""))
             AUTH.audit("tenant.app", f"reader app set to {cid}", **who)
             return note(True, "Saved. You can connect customers now." if OB.ready() else "Saved, but the server has no reader certificate yet.", base)
+        if path == f"{SET}/tenants/setup-app":
+            cid = XS.save_app(f.get("cid", ""))
+            AUTH.audit("tenant.app", f"Exchange setup app set to {cid}", **who)
+            return note(True, "Saved. Test the sign-in on your own tenant next.", base)
+        if path == f"{SET}/tenants/setup-test":
+            own = ST_primary() or ""
+            import exo
+            return XS.begin(own, me, exo.initial_domain(con(), own))
         if path == f"{SET}/tenants/add":
             new = OB.add(f.get("who", ""), me["email"])
             AUTH.audit("tenant.add", f"{f.get('who', '').strip()[:253]} ({new})", **who)
             return f"{base}/{new}"
-        m = re.fullmatch(rf"{SET}/tenants/([0-9a-f-]{{36}})/(check|start|option|disconnect|forget)", path)
+        m = re.fullmatch(rf"{SET}/tenants/([0-9a-f-]{{36}})/(check|start|option|disconnect|forget|exo-setup)", path)
         if m and m[1] in customer_tenants():
             tid, act = m[1], m[2]
             base = f"{base}/{tid}"
@@ -2738,6 +2810,8 @@ def admin_post(path, f, ip):
                 t = OB.check(tid)
                 AUTH.audit("tenant.check", f"{t['name']} ({tid}): read-only access confirmed", **who)
                 return note(True, f"Connected to {t['name']}. The app has the read permissions it needs, and no write permission or Entra admin role that can make changes.", base)
+            if act == "exo-setup":
+                return XS.begin(tid, me)
             if act == "start":
                 if f.get("agree") != "1":
                     raise OB.Problem("Tick the box to confirm the customer has agreed.")
@@ -2774,6 +2848,16 @@ def consent_callback(params, ip):
         return note(False, err, base)
     AUTH.audit("tenant.approved", f"Microsoft reported approval for {tid}", user=LOCAL.sess, ip=ip)
     return admin_post(f"{base}/check", {}, ip)
+
+
+def setup_callback(params, ip):
+    """Microsoft sends the admin's browser back here after the one-time Exchange setup sign-in."""
+    try:
+        tid, err = XS.finish(params, LOCAL.sess, ip)
+    except OB.Problem as ex:
+        return note(False, str(ex), f"{SET}/tenants")
+    base = f"{SET}/tenants" if tid == ST_primary() else f"{SET}/tenants/{tid}"
+    return note(False, err, base) if err else base
 
 
 def pem_to_der(path):
@@ -3084,6 +3168,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.redirect(oauth_callback({k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}))
         if u.path == "/settings/tenants/callback":
             return self.redirect(consent_callback({k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}, self.client_address[0]))
+        if u.path == "/settings/tenants/setup-callback":
+            return self.redirect(setup_callback({k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}, self.client_address[0]))
         if u.path == "/settings/tenants/cert":
             if not os.path.exists(OB.CRT):
                 return self.send(404, "No certificate yet.", "text/plain; charset=utf-8")
@@ -3121,7 +3207,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         line = fmt % args
         # never log one-time sign-in codes or emergency links
-        line = re.sub(r"(/settings/oauth/callback|/settings/tenants/callback|/auth/callback|/auth/emergency)\?\S*", r"\1?(hidden)", line)
+        line = re.sub(r"(/settings/oauth/callback|/settings/tenants/callback|/settings/tenants/setup-callback|/auth/callback|/auth/emergency)\?\S*", r"\1?(hidden)", line)
         sys.stdout.write("%s %s\n" % (self.address_string(), line))
         sys.stdout.flush()
 

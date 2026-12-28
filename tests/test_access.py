@@ -453,7 +453,9 @@ class Tenants(Base):
         F.use(D.con)
 
 
-if __name__ == "__main__":
+def main():
+    """Start the dashboard on a free port, run the calling file's tests, remove the throwaway folder."""
+    global PORT
     m365lib.db().close()
     A.save_conf({"TENANT_ID": OWN, "CLIENT_ID": CID})
     O.make_cert(f"{TMP}/secrets/console-app.key", f"{TMP}/secrets/console-app.crt", "test")
@@ -462,8 +464,12 @@ if __name__ == "__main__":
     PORT = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        r = unittest.main(verbosity=1, exit=False).result
+        r = unittest.main(module="__main__", verbosity=1, exit=False).result
     finally:
         import shutil
         shutil.rmtree(TMP, ignore_errors=True)
     sys.exit(not r.wasSuccessful())
+
+
+if __name__ == "__main__":
+    main()
