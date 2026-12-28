@@ -265,7 +265,8 @@ Exchange lists them with less detail. All tenants are Exchange Online, so on-pre
 
 One-time per tenant setup (a tenant admin does it by hand; m365tool never runs it):
 1. Add the application permission Office 365 Exchange Online `Exchange.ManageAsApp` to the read-only app and grant consent.
-2. Run `tools/exo_grant_readonly.ps1` (device-code sign-in). It creates the Exchange service principal, a custom role
+2. Run `tools/exo_grant_readonly.ps1` as `deploy` (device-code sign-in; if the tenant blocks device codes, error 53003,
+   copy it to a Windows PC with the ExchangeOnlineManagement module and add `-Browser`). It creates the Exchange service principal, a custom role
    "m365tool Inbox Rule Reader" cut down to `Get-InboxRule` only (Microsoft's view-only roles lack it), and assigns that
    role with View-Only Recipients and View-Only Configuration. The script header says how to undo it.
 

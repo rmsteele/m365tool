@@ -1899,8 +1899,8 @@ message text; it covers the first one too. Then <b>Grant admin consent</b>.</li>
 <li>Entra admin center &gt; App registrations &gt; the m365tool read-only app &gt; API permissions &gt; Add a permission &gt;
 <b>APIs my organization uses</b> &gt; <b>Office 365 Exchange Online</b> &gt; Application permissions &gt;
 <code>Exchange.ManageAsApp</code>. Then <b>Grant admin consent</b>.</li>
-<li>Give the app read-only Exchange roles: on the VM run <code>tools/exo_grant_readonly.ps1</code> (it prints a code to
-enter at microsoft.com/devicelogin as an admin). It creates one custom role limited to <code>Get-InboxRule</code> and
+<li>Give the app read-only Exchange roles: on the VM, as <code>deploy</code>, run <code>tools/exo_grant_readonly.ps1</code> (it prints a code to
+enter at microsoft.com/devicelogin as an admin; if the tenant blocks device codes, run it on a Windows PC with <code>-Browser</code>). It creates one custom role limited to <code>Get-InboxRule</code> and
 assigns it with the built-in View-Only Recipients and View-Only Configuration roles. Nothing else changes.</li>
 <li>Wait up to an hour for Exchange to apply the roles. The inventory runs hourly; this card then shows Working.</li></ol>
 <p class="muted">Outlook rules marked "client only" run only in Outlook on one PC and keep some of their details there.
@@ -2625,7 +2625,8 @@ def p_set_tenant(tid, params):
         cmd = (f"pwsh /srv/m365tool/app/tools/exo_grant_readonly.ps1 -AppId {t['client_id']} -ServicePrincipalId {t.get('sp_id')} -Organization {t.get('initial')}")
         out += (f'<h2>Exchange reading: {"on" if t.get("exchange") else "off"}</h2><div class="card"><p>Adds inbox rules, forwarding, mail flow rules and Find email. '
                 f'The customer\'s Exchange or Global Administrator gives the app read-only Exchange roles once.</p>'
-                + ("" if t.get("exchange") else f'<ol><li>On the server, run this. It prints a code; the customer\'s admin enters it at microsoft.com/devicelogin.{copy_block("exo", cmd)}</li>'
+                + ("" if t.get("exchange") else f'<ol><li>On the server, signed in as <code>deploy</code>, run this. It prints a code; the customer\'s admin enters it at microsoft.com/devicelogin.{copy_block("exo", cmd)}'
+                   'If Microsoft refuses with error 53003, the customer blocks device codes. Leave that policy on: copy the script to a Windows PC with the Exchange Online module and add <code>-Browser</code>.</li>'
                    '<li>Wait up to an hour for Exchange to apply it, then turn reading on here.</li></ol>')
                 + (btn(f"{T}/option", "Turn Exchange reading off", name="exchange", value="0") if t.get("exchange") else
                    btn(f"{T}/option", "Turn Exchange reading on", name="exchange", value="1")) + "</div>")

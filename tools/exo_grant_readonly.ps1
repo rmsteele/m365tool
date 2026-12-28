@@ -1,6 +1,8 @@
 <#
 One-time, per tenant: give the m365tool app READ-ONLY Exchange Online access for the mail rule inventory.
 Run by a tenant admin. It signs in with a device code (open https://microsoft.com/devicelogin and enter the code).
+If the tenant blocks device codes (error 53003, "Block device code flow"), leave that policy on: copy this file to a
+Windows PC that has the ExchangeOnlineManagement module and add -Browser for a normal browser sign-in.
 
 What it creates in Exchange Online (nothing else changes):
   1. An Exchange service principal for the m365tool app (points at the app's existing enterprise application).
@@ -15,17 +17,33 @@ To undo: Remove-ManagementRoleAssignment for the three assignments, Remove-Manag
 Remove-ServicePrincipal -Identity <ObjectId>.
 
   pwsh ./exo_grant_readonly.ps1 -AppId <client id> -ServicePrincipalId <enterprise app object id> -Organization <x.onmicrosoft.com>
+      [-Browser] [-Admin <admin sign-in name>]
 #>
 param(
     [Parameter(Mandatory)] [string] $AppId,
     [Parameter(Mandatory)] [string] $ServicePrincipalId,
-    [Parameter(Mandatory)] [string] $Organization
+    [Parameter(Mandatory)] [string] $Organization,
+    [switch] $Browser,
+    [string] $Admin
 )
 $ErrorActionPreference = 'Stop'
 $RoleName = 'm365tool Inbox Rule Reader'
 Import-Module ExchangeOnlineManagement
 Write-Host "Sign in as an Exchange or Global administrator of $Organization." -ForegroundColor Cyan
-Connect-ExchangeOnline -Device -Organization $Organization -ShowBanner:$false
+if ($Browser) {
+    $signin = @{ DisableWAM = $true; ShowBanner = $false }   # the web browser, not the account signed in to Windows
+    if ($Admin) { $signin.UserPrincipalName = $Admin }
+    Connect-ExchangeOnline @signin
+} else {
+    Connect-ExchangeOnline -Device -Organization $Organization -ShowBanner:$false
+}
+# Stop before changing anything if the sign-in landed in another tenant.
+$domains = @(Get-AcceptedDomain | ForEach-Object { "$($_.DomainName)" })
+if ($domains -notcontains $Organization) {
+    Disconnect-ExchangeOnline -Confirm:$false
+    throw "Signed in to the wrong tenant ($($domains -join ', ')). Nothing was changed. Sign in as an admin of $Organization."
+}
+Write-Host "Signed in to $Organization."
 
 if (-not (Get-ServicePrincipal -Identity $ServicePrincipalId -ErrorAction SilentlyContinue)) {
     New-ServicePrincipal -AppId $AppId -ObjectId $ServicePrincipalId -DisplayName 'm365tool (read-only)' | Out-Null
