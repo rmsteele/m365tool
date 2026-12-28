@@ -1927,16 +1927,22 @@ def exo_settings():
             perms = set()
         loc = '<span class="sev okb">On</span>' if MT.can_locate(perms) else '<span class="sev Info">Off</span>'
         txt = '<span class="sev okb">On</span>' if MT.can_search_text(perms) else '<span class="sev Info">Off</span>'
+        cust = customer_tenants().get(t["tenant_id"])
+        ask = (f'<br><a class="btn sec" href="{e(OB.consent_url(t["tenant_id"]))}" rel="noreferrer">Approve for this customer</a> '
+               '<span class="muted">after step 1 below; sign in as this customer\'s Global Administrator</span>'
+               if cust and cust["state"] == "active" and not MT.can_locate(perms) else "")
         out.append(f'<div class="card"><b>{e(t["name"] or t["tenant_id"])}</b><br>{loc} Where each message is now, with a link '
                    f'to open it (Mail.ReadBasic.All: folders, subjects and addresses, never the message text)<br>{txt} Search '
-                   f'inside message text (Mail.Read: lets the app read every message in every mailbox)</div>')
+                   f'inside message text (Mail.Read: lets the app read every message in every mailbox){" · own tenant only" if cust else ""}{ask}</div>')
     out.append('''<details class="card"><summary><b>Turning them on</b></summary><ol>
-<li>Entra admin center &gt; App registrations &gt; the m365tool read-only app &gt; API permissions &gt; Add a permission &gt;
-Microsoft Graph &gt; <b>Application permissions</b>.</li>
-<li>Add <code>Mail.ReadBasic.All</code> for "where is it now". Add <code>Mail.Read</code> only if you also want to search inside
-message text; it covers the first one too. Then <b>Grant admin consent</b>.</li>
-<li>Both are read-only. Mail.Read is the more sensitive one: anyone who controls this VM could read any mailbox. Exchange
-"RBAC for Applications" can later limit either one to chosen mailboxes.</li></ol></details>''')
+<li><b>Customers, once for all of them:</b> in your own Entra admin center &gt; App registrations &gt; <b>m365tool reader</b> &gt;
+API permissions &gt; Add a permission &gt; Microsoft Graph &gt; <b>Application permissions</b> &gt; <code>Mail.ReadBasic.All</code> &gt;
+Add permissions. This changes nothing for a customer until they approve it.</li>
+<li><b>Then for each customer:</b> click <b>Approve for this customer</b> above and sign in as that customer's Global Administrator.</li>
+<li><b>Never add <code>Mail.Read</code> to m365tool reader.</b> It can read every message in every mailbox, and m365tool stops reading a
+customer whose app holds it. Searching inside message text is for your own tenant only.</li>
+<li><b>Your own tenant</b> uses its own app: add the permission there the same way, then <b>Grant admin consent</b>. <code>Mail.Read</code>
+there means anyone who controls this VM could read any of your mailboxes.</li></ol></details>''')
     out.append('''<details class="card"><summary><b>Setting up the Exchange rule inventory (once per tenant)</b></summary><ol>
 <li>Entra admin center &gt; App registrations &gt; the m365tool read-only app &gt; API permissions &gt; Add a permission &gt;
 <b>APIs my organization uses</b> &gt; <b>Office 365 Exchange Online</b> &gt; Application permissions &gt;
@@ -2847,6 +2853,7 @@ def consent_callback(params, ip):
     if err:
         return note(False, err, base)
     AUTH.audit("tenant.approved", f"Microsoft reported approval for {tid}", user=LOCAL.sess, ip=ip)
+    MT.TOKENS.pop(tid, None)               # the old token does not carry newly approved permissions
     return admin_post(f"{base}/check", {}, ip)
 
 
