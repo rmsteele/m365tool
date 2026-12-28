@@ -1026,9 +1026,10 @@ def c_sophos(tid, r, q, window):
         out.append([(when, link) if link else when,
                     x["for_recipient"] or x["recipients"], x["envelope_sender"] or x["sender"],
                     (x["subject"] or "(no subject)", link) if link else (x["subject"] or "(no subject)"),
+                    "No longer in quarantine" if x["gone"] else "Still in quarantine",
                     SO.reason_text(x["reason"]) + (f" ({SO.detail_text(x['reason_detail'])})" if x["reason_detail"] else ""),
                     x["direction"], x["client_ip"], x["attachments"] or 0])
-    return ["Quarantined (UTC)", "For", "From", "Subject", "Reason", "Direction", "Sending IP", "Attachments"], out
+    return ["Quarantined (UTC)", "For", "From", "Subject", "Now", "Reason", "Direction", "Sending IP", "Attachments"], out
 
 
 def c_admin_by_person(tid, r, q, window):

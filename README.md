@@ -242,7 +242,17 @@ per linked tenant:
 - Sophos Email quarantine and post-delivery quarantine (`sophos_quarantine`, 30 days back on the first run, then
   incrementally). Records carry the Internet message ID, so message history, Find email and the gateway work match
   them exactly to Microsoft's message trace.
+- The email entries of Sophos's audit log (`sophos_audit`, 89 days back on the first run): who released or deleted a
+  quarantined message, and allow/block list entries. Needed because Sophos drops a message from the quarantine list
+  once it is released. Every six hours all 30 days are re-read, and records Sophos no longer lists get a `gone` time.
 - Open Sophos Central alerts (`sophos_alerts`; an alert no longer listed was cleared in Sophos Central).
+
+Message history and Find email then show each message's quarantine state (`outcomes()`): still held, released, deleted,
+expired, or probably held (no Sophos record, but it came back 15 minutes or more after it was sent for scanning), with
+the reason, who released it, and whether the sender is on the allow list. Two limits: Sophos has no API for the allow
+list itself, so that part comes from the last 90 days of its log; and the log does not say whether an entry allows or
+blocks, so an entry written within 10 seconds of a release counts as allow and with a deletion as block. The reason for
+a message released before m365tool copied it is not available from Sophos.
 
 Findings for the alert engine: open Sophos alerts (severity as Sophos rates it), mail pulled out of mailboxes after
 delivery (7 days), and a failing copy. Seven reports sit under Email threats. `python sophos.py test` checks the

@@ -378,6 +378,11 @@ def search(tid, f, live=True):
             seen = {r["message_id"] for r in known}
             rows = known + [h for h in hits if h["message_id"] not in seen]
             notes.append(f"Message text searched in {len(internal)} mailbox(es).")
+    try:
+        import sophos as SO
+        SO.refresh(conn, tid)                     # so the list can say what Sophos held or released
+    except Exception as ex:
+        notes.append(f"Sophos quarantine check failed: {str(ex)[:160]}")
     conn.close()
     return {"rows": rows, "notes": notes, "start": iso(start), "end": iso(end)}
 
@@ -530,18 +535,27 @@ def history(tid, mid, when=None):
                               + (f". Release status: {rel}" if rel else "")
                               + (f". It will be deleted automatically on {fmt_time(qm['Expires'])}" if qm.get("Expires") else "") + ".",
                       "raw": None})
-    # 3b. Sophos Email quarantine (the hourly copy; refreshed when it is more than 10 minutes old)
-    sophos_recs = []
+    # 3b. Sophos Email quarantine (the hourly copy, refreshed when old, plus a live check of this sender)
+    sophos_recs, sophos_out, sender_dns = [], [], None
     try:
         import sophos as SO
         if SO.configured():
-            lc = SO.last_copy(conn, tid)
-            if lc and lc.get("linked") and (utcnow() - parse(lc["taken"])).total_seconds() > 600:
-                SO.collect(conn, tid)
+            lc = SO.refresh(conn, tid)
+            if lc and lc.get("ok") and sender and center:
+                SO.check_sender(conn, tid, sender, center)
             sophos_recs = SO.records_for(conn, tid, mid)
-            lc = SO.last_copy(conn, tid)
-            if lc and not lc.get("ok") and lc.get("linked"):
+            if lc and not lc.get("ok"):
                 notes.append(f"Sophos quarantine check failed: {str(lc.get('error'))[:160]}")
+            elif lc and lc.get("audit_error"):
+                notes.append("Sophos's audit log could not be read, so who released a message or allowed its sender is not known: "
+                             + str(lc["audit_error"])[:160])
+            if lc:
+                frm = sender or next((x["sender"] for x in sophos_recs), "")
+                sophos_out = SO.outcomes(SO.audit_events(conn, tid), frm, subject or next((x["subject"] for x in sophos_recs), ""),
+                                         [r for r in rows if internal(r["recipient"])], sophos_recs, SO.others_from(conn, tid, frm, mid))
+                if frm and any({o["reason"], *(o.get("others") or [])} & {"dmarc", "spf", "dkim"} for o in sophos_out):
+                    import emailcheck
+                    sender_dns = {"domain": frm.split("@")[-1], **emailcheck.dns_profile(frm.split("@")[-1])}
     except Exception as ex:
         notes.append(f"Sophos quarantine check failed: {str(ex)[:160]}")
     for sq in sophos_recs:
@@ -552,15 +566,27 @@ def history(tid, mid, when=None):
             txt = (f"Sophos Email took the message back out of {who_for}'s mailbox after it was delivered and put it in "
                    f"post-delivery quarantine because of {SO.reason_text(sq['reason'])}")
         else:
-            txt = (f"Sophos Email held the message for {who_for} in quarantine because of {SO.reason_text(sq['reason'])}, "
-                   "so it was not delivered")
+            txt = f"Sophos Email put the message for {who_for} in quarantine because of {SO.reason_text(sq['reason'])}"
         if sq["reason_detail"]:
             txt += f" ({SO.detail_text(sq['reason_detail'])})"
-        txt += (". It stays in Sophos quarantine until someone releases it or it expires (normally after 30 days); "
-                "release or delete it in Sophos Central. m365tool only reads.")
+        txt += "." if sq["gone"] else (". It stays there until someone releases it or it expires (normally after 30 days). "
+                                       "Release or delete it in Sophos Central; m365tool only reads.")
         steps.append({"time": sq["quarantined"] or sq["received"], "who": "Sophos Email", "kind": "sophos", "text": txt,
                       "link": "https://central.sophos.com/manage/email/quarantine", "link_text": "Sophos Central quarantine",
                       "raw": None})
+    for o in sophos_out:
+        if o["state"] == "held":
+            continue                                  # the step above says it
+        if not o["reason"]:
+            steps.append({"time": o["held_at"] or "", "who": "Sophos Email", "kind": "sophos", "raw": None, "text":
+                          f"Sophos Email {'most likely ' if o['state'] == 'likely' else ''}put the message for {o['recipient']} in "
+                          "quarantine. " + SO.explain_reason(o)})
+        if o["at"] or o["back"]:
+            steps.append({"time": o["at"] or o["back"], "who": o["who"] or "Sophos Email", "kind": "sophos", "raw": None,
+                          "text": SO.explain_state(o, fmt_time)})
+        if o["allowed_with_release"]:
+            steps.append({"time": o["allowed_with_release"]["at"], "who": o["allowed_with_release"]["who"], "kind": "sophos", "raw": None,
+                          "text": f"{sender} was added to the Sophos allow list" + (f" for {o['recipient']} only." if o["allowed_with_release"]["own"] else ".")})
     # 4. audit log records that name this message
     t0 = (center or utcnow() - dt.timedelta(days=KEEP_DAYS)) - dt.timedelta(days=2)
     evs = conn.execute("SELECT id, creation_time, operation, user_id, client_ip, raw FROM events WHERE tenant_id=? AND creation_time>=? "
@@ -660,7 +686,7 @@ def history(tid, mid, when=None):
     steps.sort(key=lambda s: ((s["time"] or "").rstrip("Z")[:19], rank.get(s["kind"], 9)))
     conn.close()
     return {"mid": mid, "sender": sender, "subject": subject, "recipients": recipients, "rows": rows, "steps": steps,
-            "copies": copies, "quarantine": quarantine, "sophos": sophos_recs, "notes": notes, "internal_sender": internal(sender),
+            "copies": copies, "quarantine": quarantine, "sophos": sophos_recs, "sophos_out": sophos_out, "sender_dns": sender_dns, "notes": notes, "internal_sender": internal(sender),
             "checked": iso(utcnow()), "perms": sorted(perms)}
 
 
@@ -690,7 +716,7 @@ def summary(h):
     final = {}
     for r in sorted(h["rows"], key=lambda r: r["received"] or ""):
         final[r["recipient"]] = r          # a recipient can appear twice, e.g. out to a filtering service and back
-    held_at = {(x["for_recipient"] or "").lower() for x in h.get("sophos") or [] if x["kind"] == "quarantine"}
+    held_at = {o["recipient"] for o in h.get("sophos_out") or [] if o["state"] == "held"}
     st = {}
     for rc, r in final.items():
         k = r["status"] or "unknown"
@@ -706,12 +732,14 @@ def summary(h):
         txt = meaning.get(k, k)
         parts.append(f"{txt[:1].upper()}{txt[1:]}: {', '.join(v[:6])}" + (f" and {len(v) - 6} more" if len(v) > 6 else "") + ".")
     sq = h.get("sophos") or []
-    held = sorted({x["for_recipient"] or x["recipients"] for x in sq if x["kind"] == "quarantine"})
     pulled = sorted({x["for_recipient"] or x["recipients"] for x in sq if x["kind"] == "post-delivery"})
-    if held:
-        import sophos as SO
-        parts.append(f"Sophos Email held it in quarantine ({SO.reason_text(sq[0]['reason'])}) for {', '.join(held[:6])}, so it "
-                     "did not reach " + ("that mailbox." if len(held) == 1 else "those mailboxes."))
+    said = {"held": "Sophos Email still has it in quarantine for", "released": "Sophos Email put it in quarantine and it was later released for",
+            "deleted": "It was deleted from Sophos quarantine, never delivered, for", "expired": "It expired in Sophos quarantine, never delivered, for",
+            "left": "It was in Sophos quarantine and is no longer listed there for", "likely": "Sophos Email probably quarantined it before it was delivered to"}
+    for k, txt in said.items():
+        who = [o["recipient"] for o in h.get("sophos_out") or [] if o["state"] == k]
+        if who:
+            parts.append(f"{txt} {', '.join(who[:6])}" + (f" and {len(who) - 6} more" if len(who) > 6 else "") + ".")
     if pulled:
         parts.append(f"Sophos Email removed it after delivery from: {', '.join(pulled[:6])}.")
     now = [c for c in h["copies"] if c.get("folder")]

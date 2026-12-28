@@ -122,6 +122,8 @@ form.rfind{display:flex;gap:8px;align-items:center;margin:8px 0}form.rfind input
 border:1px solid var(--line);border-radius:6px;font:inherit}
 .bar{height:8px;background:var(--accent);border-radius:4px;min-width:2px}.muted{color:var(--muted)}
 pre{background:#0b1020;color:#d1e0ff;padding:14px;border-radius:8px;overflow:auto;font-size:12px;line-height:1.4}
+.quar{border-left:6px solid var(--med);background:#fffaf0}.quar.q-held,.quar.q-deleted,.quar.q-expired{border-left-color:var(--crit);background:#fff5f4}
+.quar h2{margin-top:0}.quar tr:first-child:has(th:empty){display:none}.quar .sev{padding:2px 10px}tr:has(.k-sophos) td{background:#fff6e5}
 .legend span{display:inline-flex;align-items:center;gap:5px;margin-right:14px;font-size:12px;color:var(--muted)}
 .legend i{width:10px;height:10px;border-radius:2px;display:inline-block}
 .kv td:first-child{color:var(--muted);width:220px}
@@ -1454,25 +1456,46 @@ def p_mail_search(tid, params):
         if (r["received"] or "") < (m["r"]["received"] or "~"):
             m["r"] = r
     order = sorted(msgs.values(), key=lambda m: m["r"]["received"] or "", reverse=True)
-    held = {}
-    if q1("SELECT 1 FROM sqlite_master WHERE name='sophos_quarantine'"):
+    held, pulled = {}, {}
+    if q1("SELECT 1 FROM sqlite_master WHERE name='sophos_audit'"):
         import sophos as SO
         mids = [m["r"]["message_id"] for m in order[:500] if m["r"]["message_id"]]
         for i in range(0, len(mids), 400):
             chunk = mids[i:i + 400]
-            for x in q(f"SELECT mime_id, kind, reason FROM sophos_quarantine WHERE tenant_id=? AND mime_id IN "
-                       f"({','.join('?' * len(chunk))})", tid, *chunk):
-                held[x["mime_id"]] = ("Pulled out after delivery: " if x["kind"] == "post-delivery" else "Held: ") + \
-                    SO.reason_text(x["reason"])
+            for x in q(f"SELECT * FROM sophos_quarantine WHERE tenant_id=? AND mime_id IN ({','.join('?' * len(chunk))})", tid, *chunk):
+                (pulled if x["kind"] == "post-delivery" else held).setdefault(x["mime_id"], []).append(x)
+        legs, domains = {}, MT.org_domains(con(), tid)
+        for r in res["rows"]:
+            if (r["recipient"] or "").split("@")[-1].lower() in domains:
+                legs.setdefault(r["message_id"], []).append(r)
+        events = SO.audit_events(con(), tid) if SO.link(con(), tid)["tenant"] else []
+        linked = bool(events or held)
+    else:
+        linked = False
+
+    def sophos_cell(r):
+        mid = r["message_id"]
+        out = []
+        for o in (SO.outcomes(events, r["sender"], r["subject"], legs.get(mid, []), held.get(mid, [])) if linked and mid else []):
+            t = SO.STATE[o["state"]] + (SO.reason_text(o["reason"]) if o["reason"] else "",)
+            if t not in out:
+                out.append(t)
+        cell = "<br>".join(f'<span class="sev {c}">{e(lab)}</span>' + (f" {e(why)}" if why else "") for c, lab, why in out)
+        if mid in pulled:
+            cell += ("<br>" if cell else "") + f'<span class="sev High">Pulled out after delivery</span> {e(SO.reason_text(pulled[mid][0]["reason"]))}'
+        return cell
     rows = []
     for m in order[:500]:
         r = m["r"]
+        sc = sophos_cell(r)
         link = url(f"{T}/message", mid=r["message_id"], d=(r["received"] or "")[:10]) if r["message_id"] else None
         to = ", ".join(sorted(set(m["to"]))[:3]) + (f" +{len(set(m['to'])) - 3}" if len(set(m["to"])) > 3 else "")
         rows.append(((a(link, (r["received"] or "")[:16].replace("T", " ")) if link else e(r["received"])),
                      e(r["sender"]), e(to), a(link, r["subject"] or "(no subject)") if link else e(r["subject"]),
+                     # Microsoft calls it Delivered once Sophos has accepted it, even when Sophos then holds it
+                     "Not delivered: Sophos holds it" if "Still in quarantine" in sc and len(set(m["to"])) == 1 else
                      e(", ".join(sorted(s for s in m["st"] if s))),
-                     (f'<span class="sev High">Sophos</span> {e(held[r["message_id"]])}' if r["message_id"] in held else ""),
+                     sc,
                      a(link, "History ›") if link else ""))
     notes = "".join(f'<div class="card msg">{e(n)}</div>' for n in res["notes"])
     body += notes + f'<h2>{len(order):,} message(s)' + (" (showing the newest 500)" if len(order) > 500 else "") + \
@@ -1493,6 +1516,24 @@ def kind_icon(k):
     return f'<span class="ico k-{k}" title="{e(KIND_LABEL[k])}">{icon("created" if k == "changed" else k, label=KIND_LABEL[k])}</span>'
 
 
+def quarantine_card(h):
+    """The highlighted answer: was it in Sophos quarantine, why, who released it, is the sender allowed."""
+    import sophos as SO
+    out = ""
+    for o in h.get("sophos_out") or []:
+        c, lab = SO.STATE[o["state"]]
+        d = h.get("sender_dns") if {o["reason"], *(o.get("others") or [])} & {"dmarc", "spf", "dkim"} else None
+        why = e(SO.explain_reason(o))
+        if d:
+            why += (f'<br>Checked just now: <b>{e(d["domain"])}</b> ' + ("publishes an SPF record" if d["spf"] else "publishes <b>no SPF record</b>")
+                    + (f' and a DMARC policy of “{e(d["dmarc_policy"] or "unreadable")}”.' if d["dmarc"] else " and no DMARC record."))
+        out += (f'<div class="card quar q-{e(o["state"])}"><h2><span class="sev {c}">{e(lab)}</span> Sophos quarantine: {e(o["recipient"])}</h2>'
+                + table(["", ""], [("<b>Now</b>", e(SO.explain_state(o, MT.fmt_time))), ("<b>Why</b>", why),
+                                   ("<b>Allow list</b>", e(SO.explain_allow(o, MT.fmt_time)))])
+                + f'<p>{a("https://central.sophos.com/manage/email/quarantine", "Open the Sophos Central quarantine")}</p></div>')
+    return out
+
+
 def p_message(tid, params):
     T = f"/t/{tid}"
     mid = (params.get("mid") or "").strip()
@@ -1510,6 +1551,7 @@ def p_message(tid, params):
     who = lambda x: user_link(tid, x) if x and "@" in x else e(x)
     body = tabs(tid, "/mail-search")
     body += f'<div class="card"><h2>In short</h2><p>{e(MT.summary(h))}</p></div>'
+    body += quarantine_card(h)
     if h["copies"]:
         rows = []
         for c in h["copies"]:
