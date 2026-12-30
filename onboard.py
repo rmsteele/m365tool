@@ -68,6 +68,23 @@ def save(tid, **changes):
         return dict(t)
 
 
+def org_facts(org, tid):
+    domains = [d["name"] for d in org.get("verifiedDomains") or [] if DOMAIN.fullmatch(d["name"].lower())]
+    return {"name": org.get("displayName") or tid, "domains": domains[:20]}
+
+
+def refresh_names(conn):
+    """A customer can be renamed or get new domains after it was connected: take both from the collector's hourly read,
+    when that is newer than our own last check."""
+    for tid, t in customer_tenants().items():
+        row = conn.execute("SELECT taken, data FROM snapshots WHERE tenant_id=? AND kind='organization' AND ok=1", (tid,)).fetchone()
+        org = (json.loads(row[1]) or [{}])[0] if row and row[0] > (t.get("checked") or "") else {}
+        if org.get("displayName"):
+            new = org_facts(org, tid)
+            if any(t.get(k) != v for k, v in new.items()):
+                save(tid, **new)
+
+
 def forget(tid):
     """Drop a tenant that was never started."""
     with _lock:
@@ -274,8 +291,9 @@ def check(tid):
         premium = False
     else:
         raise Problem(f"The sign-in log could not be read (HTTP {st} {code}). Wait a minute and check again.")
-    domains = [d["name"] for d in org.get("verifiedDomains") or [] if DOMAIN.fullmatch(d["name"].lower())]
-    return save(tid, checked=iso(utcnow()), name=org.get("displayName") or tid, domains=domains[:20], premium=premium,
+    facts = org_facts(org, tid)
+    domains = facts["domains"]
+    return save(tid, checked=iso(utcnow()), **facts, premium=premium,
                 sp_id=sp["id"] if GUID.fullmatch(sp["id"]) else "",
                 initial=next((d["name"] for d in org.get("verifiedDomains") or [] if d.get("isInitial") and d["name"] in domains), ""))
 

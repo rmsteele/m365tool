@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Sign-in, first-run setup, users, tenant onboarding. Runs against a throwaway folder and a fake Microsoft: never
 touches the real config, database or any tenant.   ../venv/bin/python tests/test_access.py"""
-import base64, http.client, io, json, os, sys, tempfile, threading, time, unittest, urllib.error, urllib.parse
+import base64, html, http.client, io, json, os, sys, tempfile, threading, time, unittest, urllib.error, urllib.parse
 from http.server import ThreadingHTTPServer
 from unittest import mock
 
@@ -352,6 +352,29 @@ class Tenants(Base):
         self.assertEqual((m365lib.load_tenants(), self.state()["ai"]), ([], False))
         self.assertIn("msg bad", self.w.follow(self.w.post(T + "/forget")))
         self.assertEqual(oct(os.stat(m365lib.TENANTS_FILE).st_mode & 0o777), "0o600")
+
+    def test_renamed_later(self):
+        self.ms()
+        self.add()
+        O.save(CUST, state="active", name="Old Name", domains=["cust.test"], checked="2026-01-01T10:00:00")
+        c = m365lib.db()
+        def snap(at, name, ok=1):
+            c.execute("INSERT OR REPLACE INTO snapshots VALUES (?,?,?,?,?)", (CUST, "organization", at, ok, json.dumps(
+                [{"displayName": name, "verifiedDomains": [{"name": "cust.test"}, {"name": "new.test"}]}])))
+            c.commit()
+        try:
+            for at, name, ok, want in (("2026-01-01T09:00:00", "Older read", 1, "Old Name"), ("2026-01-01T11:00:00", "Failed", 0, "Old Name"),
+                                       ("2026-01-01T11:00:00", "New <Name>", 1, "New <Name>")):
+                snap(at, name, ok)
+                page = self.w.get("/settings/tenants")[2]
+                self.assertIn(html.escape(want), page)
+                self.assertEqual(self.state()["name"], want)
+            self.assertNotIn("Old Name", page)
+            self.assertIn("new.test", page)
+            self.assertEqual(self.state()["checked"], "2026-01-01T10:00:00")
+        finally:
+            c.execute("DELETE FROM snapshots WHERE tenant_id=? AND kind='organization'", (CUST,))
+            c.commit()
 
     def refused(self, words, **k):
         T = self.add()

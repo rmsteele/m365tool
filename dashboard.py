@@ -2676,6 +2676,7 @@ STATE = {"pending": ("Info", "Not started"), "active": ("okb", "Connected"), "of
 
 
 def p_set_tenants(params):
+    OB.refresh_names(con())
     crumbs = [("/", "All tenants"), (SET, "Settings"), (None, "Tenants")]
     out = shown_note(params) + set_tabs("/tenants")
     rows = []
@@ -2800,6 +2801,7 @@ def exo_card(tid, t, T):
 
 
 def p_set_tenant(tid, params):
+    OB.refresh_names(con())
     t = customer_tenants().get(tid)
     if not t:
         return None
