@@ -6,7 +6,7 @@
   collector.py reindex   rebuild the events table from the raw audit files on disk
 """
 import datetime as dt, fcntl, glob, gzip, json, logging, os, sys, urllib.parse
-from m365lib import (RAW_DIR, ROOT, Token, db, graph_all, http_get, iso, load_tenants, log, parse, utcnow)
+from m365lib import (RAW_DIR, ROOT, Token, db, graph_all, http_get, iso, load_tenants, log, parse, show, utcnow, zone_abbr)
 
 CONTENT_TYPES = ["Audit.AzureActiveDirectory", "Audit.Exchange", "Audit.SharePoint", "Audit.General"]
 RETENTION = dt.timedelta(days=7)        # Microsoft keeps feed content 7 days
@@ -221,15 +221,15 @@ def status():
     print("Events by feed:")
     for r in c.execute("SELECT content_type, COUNT(*) n, MIN(creation_time) lo, MAX(creation_time) hi "
                        "FROM events GROUP BY 1 ORDER BY 2 DESC"):
-        print(f"  {r['content_type']:28} {r['n']:>8}   {r['lo']} .. {r['hi']}")
+        print(f"  {r['content_type']:28} {r['n']:>8}   {show(r['lo'])} .. {show(r['hi'])}")
     print("Events:", c.execute("SELECT COUNT(*) FROM events").fetchone()[0],
           "| blobs:", c.execute("SELECT COUNT(*) FROM blobs").fetchone()[0],
           "| sign-ins:", c.execute("SELECT COUNT(*) FROM signins").fetchone()[0])
     print("Snapshots:", ", ".join(f"{r['kind']}{'' if r['ok'] else '(STALE)'}" for r in
                                   c.execute("SELECT kind, ok FROM snapshots ORDER BY kind")))
-    print("Last runs (UTC):")
+    print(f"Last runs (times in {zone_abbr()}):")
     for r in c.execute("SELECT * FROM runs ORDER BY started DESC LIMIT 5"):
-        print(f"  {r['started']} -> {r['finished']}  blobs+{r['blobs_new']} events+{r['events_new']} "
+        print(f"  {show(r['started'])} -> {show(r['finished'])}  blobs+{r['blobs_new']} events+{r['events_new']} "
               f"signins+{r['signins_new']} snap={r['snapshot']}  {'OK' if r['ok'] else 'ERROR ' + str(r['error'])}")
 
 

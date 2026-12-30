@@ -15,7 +15,7 @@ Run as deploy:  /srv/m365tool/venv/bin/python /srv/m365tool/app/users.py ...
 """
 import getpass, json, re, sys, time, urllib.parse
 import auth as AUTH
-from m365lib import Token, db as cdb, http_get, iso, load_tenants, utcnow
+from m365lib import Token, db as cdb, http_get, iso, load_tenants, show, utcnow
 
 GUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 EMAIL = re.compile(r"^[^@\s]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
@@ -234,7 +234,7 @@ def main(a):
     elif cmd == "audit":
         n = int(rest[0]) if rest and rest[0].isdigit() else 30
         for r in reversed(AUTH.db().execute("SELECT * FROM audit ORDER BY id DESC LIMIT ?", (n,)).fetchall()):
-            print(f"{r['at']}  {r['action']:<18} {r['email'] or '-':<36} {r['detail'] or ''}")
+            print(f"{show(r['at'])}  {r['action']:<18} {r['email'] or '-':<36} {r['detail'] or ''}")
     else:
         die(f"Unknown command {cmd}. Run users.py help")
 

@@ -1,6 +1,6 @@
 """Posture model and rule checks, shared by the dashboard and the alert engine. Read-only."""
 import collections, datetime as dt, json, urllib.parse
-from m365lib import customer_tenants, parse, utcnow
+from m365lib import customer_tenants, parse, show, utcnow
 
 MODERN_CLIENTS = {"Browser", "Mobile Apps and Desktop clients", ""}
 SOPHOS_SEV = {"high": "High", "medium": "Medium", "low": "Low"}
@@ -205,7 +205,7 @@ def findings(tid):
         for t in mt[:10]:
             acts = "; ".join(json.loads(t["actions"] or "[]"))
             lines.append(f'- {mailrules.describe(t)}{" (" + acts + ")" if acts else ""}, changed by {t["actor"] or "unknown"}'
-                         f'{" from " + t["client_ip"] if t["client_ip"] else ""} at {(t["last_seen"] or "")[:16].replace("T", " ")} UTC.')
+                         f'{" from " + t["client_ip"] if t["client_ip"] else ""} at {show(t["last_seen"], 16, True)}.')
         if len(mt) > 10:
             lines.append(f"- and {len(mt) - 10} more.")
         add("mail_threats", "Critical" if any(t["sev"] == "Critical" for t in mt) else "High",
@@ -248,7 +248,7 @@ def findings(tid):
                "ORDER BY raised DESC", tid)
         if sa:
             sev = min((SOPHOS_SEV.get(x["severity"], "Low") for x in sa), key=lambda v: SEV_ORDER[v])
-            lines = [f'- {(x["raised"] or "")[:16].replace("T", " ")} UTC, {x["severity"] or "?"}: {x["description"] or x["product"]}'
+            lines = [f'- {show(x["raised"], 16, True)}, {x["severity"] or "?"}: {x["description"] or x["product"]}'
                      for x in sa[:10]] + ([f"- and {len(sa) - 10} more."] if len(sa) > 10 else [])
             add("sophos_alerts", sev, f"{len(sa)} open Sophos Central alert(s)",
                 "Alerts Sophos Central has raised and nobody has cleared yet. Review and clear them in Sophos Central.\n"

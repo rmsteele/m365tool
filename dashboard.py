@@ -6,7 +6,8 @@ Listens on 127.0.0.1 only; reach it through an SSH tunnel.
 """
 import collections, datetime as dt, hmac, html, json, os, re, secrets, sys, threading, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from m365lib import db, iso, parse, utcnow
+from m365lib import (day_range, db, iso, local_day, local_today, localize, parse, set_zone, show, show_mail_date, utcnow,
+                     zone_abbr, zone_name)
 import auth as AUTH, icons as IC, version as V
 from icons import icon
 
@@ -19,6 +20,7 @@ LOCAL = threading.local()
 def con():
     if not hasattr(LOCAL, "c"):
         LOCAL.c = db(readonly=True)
+        LOCAL.c.create_function("local_day", 1, local_day)      # calendar day in the viewer's time zone
     return LOCAL.c
 
 
@@ -50,7 +52,7 @@ def a(href, text):
 def when(s):
     if not s:
         return "—"
-    return e(s.replace("T", " ")[:19])
+    return e(show(s))
 
 
 def ago(s):
@@ -177,6 +179,14 @@ PALETTE = ["#2563eb", "#0e9f6e", "#f59e0b", "#8b5cf6", "#ef4444", "#06b6d4", "#6
 
 
 NAV_JS = """(function(){
+  // times are shown in this computer's time zone: tell the server which one, and redraw once when it changed
+  try {
+    var tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '', have = (document.cookie.match(/(?:^|; )m365tool_tz=([^;]*)/) || [])[1];
+    if (/^[A-Za-z0-9_+\\/-]{1,64}$/.test(tz) && tz !== have) {
+      document.cookie = 'm365tool_tz=' + tz + '; path=/; max-age=31536000; samesite=strict';
+      if (document.cookie.indexOf('m365tool_tz=' + tz) >= 0) { location.reload(); return; }
+    }
+  } catch (x) {}
   var b = document.getElementById('back');
   function goBack(){
     var same = document.referrer && document.referrer.indexOf(location.origin + '/') === 0;
@@ -395,7 +405,7 @@ def page(title, crumbs, body, sub="", refresh=None):
 <meta name="viewport" content="width=device-width,initial-scale=1">{f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh else ""}{ICON_LINKS}<style>{CSS}</style></head><body>
 {IC.sprite()}<header><a class="brand" href="/" title="{e(V.PRODUCT)} {e(V.display_version())}">{icon("app", "ilogo")}<b>m365tool</b></a>
 <a href="/">{icon("tenants")}All tenants</a><a href="/findings">{icon("findings")}All findings</a><a href="/mail-threats">{icon("mailthreat")}Mail threats{badge}</a><a href="/reports">{icon("reports")}Reports</a><a href="/email-check">{icon("verdict")}Email check</a><a href="/alerts">{icon("alerts")}Alerts</a><a href="/health">{icon("health")}Collector health</a><a href="/settings">{icon("settings")}Settings</a><a id="aboutlink" href="/about">{icon("about")}About</a>
-<span class="sp"></span><span class="muted">dev · tenant read-only · times UTC · Esc = back</span><a class="ver" href="/about" title="About m365tool">v{e(V.SHORT)} · Build {V.BUILD}</a>{who_box()}</header>
+<span class="sp"></span><span class="muted">dev · tenant read-only · times {e(zone_abbr())} · Esc = back</span><a class="ver" href="/about" title="About m365tool">v{e(V.SHORT)} · Build {V.BUILD}</a>{who_box()}</header>
 {mail_banner(mts)}<div class="crumbs">{cr}</div><main><div class="titlebar">{back}<h1>{e(title)}</h1></div>
 {f'<div class="sub">{sub}</div>' if sub else ''}{body}</main><dialog id="about" class="about" aria-label="About m365tool">{about_box(True)}</dialog><script src="/static/nav.js"></script></body></html>"""
 
@@ -491,7 +501,7 @@ def stacked_days(series_by_day, keys, days, height=170, link=None):
 
 
 def last_days(n=8):
-    today = utcnow().date()
+    today = local_today()
     return [(today - dt.timedelta(days=i)).isoformat() for i in range(n - 1, -1, -1)]
 
 
@@ -611,12 +621,12 @@ def p_tenant(tid):
     days = last_days()
     by = collections.defaultdict(dict)
     wls = [r["workload"] for r in q("SELECT workload, COUNT(*) n FROM events WHERE tenant_id=? GROUP BY 1 ORDER BY 2 DESC", tid)]
-    for r in q("SELECT substr(creation_time,1,10) d, workload, COUNT(*) n FROM events WHERE tenant_id=? AND creation_time>=? GROUP BY 1,2",
-               tid, days[0]):
+    for r in q("SELECT local_day(creation_time) d, workload, COUNT(*) n FROM events WHERE tenant_id=? AND creation_time>=? GROUP BY 1,2",
+               tid, day_range(days[0])[0]):
         by[r["d"]][r["workload"]] = r["n"]
     sby = collections.defaultdict(dict)
-    for r in q("SELECT substr(created,1,10) d, CASE WHEN error_code=0 THEN 'Success' ELSE 'Failure' END k, COUNT(*) n "
-               "FROM signins WHERE tenant_id=? AND created>=? GROUP BY 1,2", tid, days[0]):
+    for r in q("SELECT local_day(created) d, CASE WHEN error_code=0 THEN 'Success' ELSE 'Failure' END k, COUNT(*) n "
+               "FROM signins WHERE tenant_id=? AND created>=? GROUP BY 1,2", tid, day_range(days[0])[0]):
         sby[r["d"]][r["k"]] = r["n"]
     ftable = table(["Severity", "Finding"], [(f'<span class="sev {x["sev"]}">{x["sev"]}</span>',
                                              a(f"{T}/finding/{x['key']}", x["title"]) + f'<div class="muted">{e(x["detail"])}</div>')
@@ -663,7 +673,8 @@ def ai_block(tid, key):
     sent = a(f"{T}/finding/{key}/ai-sent", "What was sent ›")
     if r["status"] != "ok":
         return f'<div class="card"><b>AI analysis</b><p>Failed {ago(r["created"])}: {e(r["error"])}</p><p>{sent}</p></div>'
-    x = r["result"]
+    old = '"last 7 days, UTC"' in (r.get("sent") or "")      # written before times could be converted (Dec 30, 2026)
+    x = r["result"] if old else localize(r["result"])
     acts = "".join(f'<tr><td>{i}</td><td><b>{e(s["step"])}</b><div class="muted">{e(s["why"])}</div></td><td>{e(s["where"])}</td>'
                    f'<td>{e(s["user_impact"])}</td><td>{e(s["urgency"])}</td></tr>' for i, s in enumerate(x["actions"], 1))
     lst = lambda xs: "<ul>" + "".join(f"<li>{e(v)}</li>" for v in xs) + "</ul>" if xs else '<p class="muted">None.</p>'
@@ -674,7 +685,7 @@ def ai_block(tid, key):
             f'<div class="tw"><table><tr><th>#</th><th>Step</th><th>Where</th><th>Effect on users</th><th>When</th></tr>{acts}</table></div>'
             f'<h2>Evidence it relied on</h2>{lst(x["evidence"])}'
             f'<p class="muted">{e(r["model"])} · {ago(r["created"])} · {r["input_tokens"]} in / {r["output_tokens"]} out tokens · '
-            f'${r["cost_usd"]:.4f} · {sent}</p></div>')
+            f'${r["cost_usd"]:.4f} · {sent}{" · Times in this older analysis are UTC." if old else ""}</p></div>')
 
 
 def p_finding(tid, key):
@@ -696,12 +707,12 @@ def p_ai_text(tid, key, which):
         r = analyst.latest(con(), tid, key)
         if not r:
             return None
-        text, sub = r["sent"], f"The exact text sent to {e(r['model'])} {ago(r['created'])}. Placeholders only."
+        text, sub = r["sent"], f"The exact text sent to {e(r['model'])} {ago(r['created'])}. Placeholders only. Times in it are UTC."
     else:
         if not f:
             return None
         _, text, _ = analyst.compose(con(), tid, key, bind=False)
-        sub = "What would be sent if this finding were analyzed now. Nothing has been sent."
+        sub = "What would be sent if this finding were analyzed now. Nothing has been sent. Times in it are UTC."
     return page("AI input", tcrumbs(tid, (f"{T}/findings", "Findings"), (f"{T}/finding/{key}", title), (None, "AI input")),
                 f"<pre>{e(text)}</pre>", sub)
 
@@ -816,7 +827,7 @@ def p_users(tid, params):
              a(url(f"/t/{tid}/users", f="all" if u.get("accountEnabled") else "disabled"),
                "Enabled" if u.get("accountEnabled") else "Disabled"),
              a(url(f"/t/{tid}/users", f="guests" if u.get("userType") == "Guest" else "all"), u.get("userType")),
-             a(url(f"/t/{tid}/signins", user=u.get("userPrincipalName")), (u["_last"] or "never").replace("T", " ")[:19])
+             a(url(f"/t/{tid}/signins", user=u.get("userPrincipalName")), (show(u["_last"]) or "never"))
              ) for u in us]
     label = dict(USER_FILTERS).get(f, "All")
     return page(f"Users: {label}", tcrumbs(tid, (f"/t/{tid}/users", "Users"), (None, label)),
@@ -834,7 +845,7 @@ def p_user(tid, uid):
     kv = [("Sign-in name", e(upn)), ("Display name", e(u.get("displayName"))), ("Job title", e(u.get("jobTitle"))),
           ("Department", e(u.get("department"))), ("Type", e(u.get("userType"))),
           ("State", "Enabled" if u.get("accountEnabled") else "Disabled"), ("Created", when(u.get("createdDateTime"))),
-          ("Last successful sign-in", a(url(f"/t/{tid}/signins", user=upn), (u["_last"] or "never").replace("T", " ")[:19])),
+          ("Last successful sign-in", a(url(f"/t/{tid}/signins", user=upn), (show(u["_last"]) or "never"))),
           ("MFA registered", a(url(f"/t/{tid}/users", f="active"), "Yes") if u["_mfa_ok"] else "Unknown" if u["_mfa_ok"] is None else
            f'<a href="{e(url(f"/t/{tid}/users", f="nomfa"))}"><span class="sev High">No</span></a>'),
           ("Methods registered", e(", ".join(m.get("methodsRegistered") or [])) or "none"),
@@ -860,7 +871,7 @@ def p_user(tid, uid):
 
 def signin_table(tid, rows):
     return table(["Time", "User", "App", "Client", "Location", "IP", "Result", "CA"], [
-        (a(f"/t/{tid}/signin/{r['id']}", (r["created"] or "").replace("T", " ")[:19]),
+        (a(f"/t/{tid}/signin/{r['id']}", show(r["created"])),
          a(url(f"/t/{tid}/signins", user=r["upn"]), r["upn"]), a(url(f"/t/{tid}/signins", app=r["app"]), r["app"]),
          a(url(f"/t/{tid}/signins", client=r["client_app"]), r["client_app"]) +
          ("" if (r["client_app"] or "") in MODERN_CLIENTS else
@@ -884,8 +895,8 @@ def p_signins(tid, params):
             where.append(f"{col}=? COLLATE NOCASE")
             args.append(params[k])
     if params.get("day"):
-        where.append("substr(created,1,10)=?")
-        args.append(params["day"])
+        where.append("created>=? AND created<?")
+        args += day_range(params["day"])
     if params.get("notcountry"):
         where.append("country<>? AND country<>''")
         args.append(params["notcountry"])
@@ -911,7 +922,7 @@ def p_signins(tid, params):
     users = q1(f"SELECT COUNT(DISTINCT upn) FROM signins WHERE {w}", *args)
     days = last_days()
     sby = collections.defaultdict(dict)
-    for r in q(f"SELECT substr(created,1,10) d, CASE WHEN error_code=0 THEN 'Success' ELSE 'Failure' END k, COUNT(*) n "
+    for r in q(f"SELECT local_day(created) d, CASE WHEN error_code=0 THEN 'Success' ELSE 'Failure' END k, COUNT(*) n "
                f"FROM signins WHERE {w} GROUP BY 1,2", *args):
         sby[r["d"]][r["k"]] = r["n"]
     active = " · ".join(f"{e(k)} = {e(v)} ({a(url(base, **{x: y for x, y in keep.items() if x != k}), 'remove')})"
@@ -953,14 +964,14 @@ def p_signin(tid, sid):
     cat = table(["Policy", "Result", "Controls"], [(a(f"/t/{tid}/ca/{c.get('id')}", c.get("displayName")), e(c.get("result")),
                                                    e(", ".join(c.get("enforcedGrantControls") or []))) for c in ca], "No policies applied.")
     body = tabs(tid, "/signins") + table(["Field", "Value"], kv).replace("<table>", '<table class="kv">') + \
-        "<h2>Conditional Access policies evaluated</h2>" + cat + "<h2>Raw record</h2><pre>" + e(json.dumps(raw, indent=2)) + "</pre>"
+        "<h2>Conditional Access policies evaluated</h2>" + cat + "<h2>Raw record</h2><pre>" + e(json.dumps(localize(raw, True), indent=2)) + "</pre>"
     return page("Sign-in", tcrumbs(tid, (f"/t/{tid}/signins", "Sign-ins"), (url(f"/t/{tid}/signins", user=r["upn"]), r["upn"]),
-                                   (None, r["created"][:19])), body)
+                                   (None, show(r["created"]))), body)
 
 
 def event_table(tid, rows):
     return table(["Time", "Workload", "Operation", "User", "IP", "Result"], [
-        (a(f"/t/{tid}/event/{r['id']}", (r["creation_time"] or "").replace("T", " ")[:19]),
+        (a(f"/t/{tid}/event/{r['id']}", show(r["creation_time"])),
          a(url(f"/t/{tid}/activity", workload=r["workload"]), r["workload"]),
          a(url(f"/t/{tid}/events", workload=r["workload"], op=r["operation"]), r["operation"]),
          a(url(f"/t/{tid}/events", user=r["user_id"]), r["user_id"]) if "user_id" in r.keys() else "",
@@ -975,7 +986,7 @@ def p_activity(tid, params):
     if not wl:
         rows = [(r["workload"], r["n"]) for r in q("SELECT workload, COUNT(*) n FROM events WHERE tenant_id=? GROUP BY 1 ORDER BY 2 DESC", tid)]
         by = collections.defaultdict(dict)
-        for r in q("SELECT substr(creation_time,1,10) d, workload, COUNT(*) n FROM events WHERE tenant_id=? AND creation_time>=? GROUP BY 1,2", tid, days[0]):
+        for r in q("SELECT local_day(creation_time) d, workload, COUNT(*) n FROM events WHERE tenant_id=? AND creation_time>=? GROUP BY 1,2", tid, day_range(days[0])[0]):
             by[r["d"]][r["workload"]] = r["n"]
         users = [(r["user_id"], r["n"]) for r in q("SELECT user_id, COUNT(*) n FROM events WHERE tenant_id=? GROUP BY 1 ORDER BY 2 DESC LIMIT 15", tid)]
         body = tabs(tid, "/activity") + '<div class="card"><b>Audit events per day, by workload</b>' + \
@@ -987,8 +998,8 @@ def p_activity(tid, params):
     ops = [(r["operation"], r["n"]) for r in q("SELECT operation, COUNT(*) n FROM events WHERE tenant_id=? AND workload=? GROUP BY 1 ORDER BY 2 DESC", tid, wl)]
     by = collections.defaultdict(dict)
     top = [o for o, _ in ops[:6]]
-    for r in q("SELECT substr(creation_time,1,10) d, operation, COUNT(*) n FROM events WHERE tenant_id=? AND workload=? AND creation_time>=? GROUP BY 1,2",
-               tid, wl, days[0]):
+    for r in q("SELECT local_day(creation_time) d, operation, COUNT(*) n FROM events WHERE tenant_id=? AND workload=? AND creation_time>=? GROUP BY 1,2",
+               tid, wl, day_range(days[0])[0]):
         k = r["operation"] if r["operation"] in top else "Other"
         by[r["d"]][k] = by[r["d"]].get(k, 0) + r["n"]
     body = tabs(tid, "/activity") + f'<div class="card"><b>{e(wl)} events per day, top operations</b>' + \
@@ -1012,8 +1023,8 @@ def p_events(tid, params):
             args.append(params[k])
             title.append(params[k])
     if params.get("day"):
-        where.append("substr(creation_time,1,10)=?")
-        args.append(params["day"])
+        where.append("creation_time>=? AND creation_time<?")
+        args += day_range(params["day"])
         title.append(params["day"])
     w = " AND ".join(where)
     n = q1(f"SELECT COUNT(*) FROM events WHERE {w}", *args)
@@ -1024,7 +1035,7 @@ def p_events(tid, params):
     keep = {k: v for k, v in params.items() if k != "page"}
     users = [(r["user_id"], r["n"]) for r in q(f"SELECT user_id, COUNT(*) n FROM events WHERE {w} GROUP BY 1 ORDER BY 2 DESC LIMIT 10", *args)]
     ips = [(r["client_ip"], r["n"]) for r in q(f"SELECT client_ip, COUNT(*) n FROM events WHERE {w} GROUP BY 1 ORDER BY 2 DESC LIMIT 10", *args)]
-    dayrows = [(r["d"], r["n"]) for r in q(f"SELECT substr(creation_time,1,10) d, COUNT(*) n FROM events WHERE {w} GROUP BY 1 ORDER BY 1 DESC", *args)]
+    dayrows = [(r["d"], r["n"]) for r in q(f"SELECT local_day(creation_time) d, COUNT(*) n FROM events WHERE {w} GROUP BY 1 ORDER BY 1 DESC", *args)]
     active = " · ".join(f"{e(k)} = {e(v)} ({a(url(base, **{x: y for x, y in keep.items() if x != k}), 'remove')})" for k, v in keep.items())
     body = tabs(tid, "/activity") + (f'<div class="card">Filters: {active}</div>' if active else "") + \
         '<div class="grid2"><div><h2>By account</h2>' + barlist(users, lambda v: url(base, **{**keep, "user": v})) + \
@@ -1051,13 +1062,13 @@ def p_event(tid, eid):
           ("Result", e(r["result_status"])), ("Feed", e(r["content_type"])), ("Record type", e(r["record_type"])),
           ("Record ID", e(r["id"]))]
     params = raw.get("Parameters") or []
-    ptab = table(["Parameter", "Value"], [(e(x.get("Name")), e(x.get("Value"))) for x in params]) if params else ""
+    ptab = table(["Parameter", "Value"], [(e(x.get("Name")), e(localize(x.get("Value")))) for x in params]) if params else ""
     body = tabs(tid, "/activity") + table(["Field", "Value"], kv).replace("<table>", '<table class="kv">') + \
-        (f"<h2>Parameters</h2>{ptab}" if ptab else "") + "<h2>Raw record</h2><pre>" + e(json.dumps(raw, indent=2)) + "</pre>"
+        (f"<h2>Parameters</h2>{ptab}" if ptab else "") + "<h2>Raw record</h2><pre>" + e(json.dumps(localize(raw, True), indent=2)) + "</pre>"
     return page(r["operation"], tcrumbs(tid, (f"/t/{tid}/activity", "Activity"),
                                         (url(f"/t/{tid}/activity", workload=r["workload"]), r["workload"]),
                                         (url(f"/t/{tid}/events", workload=r["workload"], op=r["operation"]), r["operation"]),
-                                        (None, (r["creation_time"] or "")[:19])), body)
+                                        (None, show(r["creation_time"]))), body)
 
 
 def p_roles(tid):
@@ -1144,7 +1155,7 @@ def p_ca_one(tid, pid):
     body = tabs(tid, "/ca") + '<div class="tiles">' + tile("State", CA_STATE.get(x.get("state"), x.get("state"))) + \
         "".join(tile(f"Result: {k}", n, "last 50 sign-ins") for k, n in results.items()) + "</div>" + \
         f'<div class="card">{e(ca_scope(x))}</div><h2>Recent sign-ins evaluated by this policy</h2>' + signin_table(tid, sis) + \
-        "<h2>Full definition</h2><pre>" + e(json.dumps(x, indent=2)) + "</pre>"
+        "<h2>Full definition</h2><pre>" + e(json.dumps(localize(x, True), indent=2)) + "</pre>"
     return page(x.get("displayName"), tcrumbs(tid, (f"/t/{tid}/ca", "Conditional Access"), (None, x.get("displayName"))), body)
 
 
@@ -1232,7 +1243,7 @@ def p_score_one(tid, name):
     body = tabs(tid, "/score") + table(["Field", "Value"], kv).replace("<table>", '<table class="kv">') + \
         f'<h2>What to do</h2><div class="card">{e(strip_tags(pr.get("remediation")))}</div>' + \
         f'<h2>Effect on users</h2><div class="card">{e(strip_tags(pr.get("remediationImpact")))}</div>' + \
-        "<h2>Raw data</h2><pre>" + e(json.dumps({"score": cs, "profile": pr}, indent=2)) + "</pre>"
+        "<h2>Raw data</h2><pre>" + e(json.dumps(localize({"score": cs, "profile": pr}, True), indent=2)) + "</pre>"
     return page(pr.get("title") or name, tcrumbs(tid, (f"/t/{tid}/score", "Secure Score"), (None, pr.get("title") or name)), body)
 
 
@@ -1277,7 +1288,7 @@ def p_alerts(params):
               a(f'/t/{r["tenant_id"]}', r["tname"]) if r["tname"] else '<span class="muted">system</span>',
               f'<a href="{e(url("/alerts", **{**keep, "sev": r["sev"]}))}"><span class="sev {e(r["sev"])}">{e(r["sev"])}</span></a>',
               a(url("/alerts", **{**keep, "kind": r["kind"]}), KIND_LABEL.get(r["kind"], r["kind"])),
-              a(r["link"] or "/", r["title"]) + f'<div class="muted">{e(r["detail"])}</div>',
+              a(r["link"] or "/", r["title"]) + f'<div class="muted">{e(localize(r["detail"]))}</div>',
               items(r), a(url("/alerts", key=r["key"]), "history"), delivery(r)) for r in rows]
     active = " · ".join(f"{e(k)} = {e(v)} ({a(url('/alerts', **{x: y for x, y in keep.items() if x != k}), 'remove')})"
                         for k, v in keep.items())
@@ -1330,6 +1341,8 @@ JOBS, JLOCK = {}, threading.Lock()
 
 def job(key, fn, fresh=False):
     """Run fn() once in the background per key; pages poll with an auto-refresh until it is done."""
+    zone = zone_name()
+    key = (zone, *key)                  # results hold sentences with times in them
     with JLOCK:
         for k in [k for k, j in JOBS.items() if j["state"] == "done" and _time.time() - j["t"] > 900]:
             del JOBS[k]
@@ -1341,6 +1354,7 @@ def job(key, fn, fresh=False):
             JOBS[key] = j
 
             def run():
+                set_zone(zone)
                 try:
                     j["result"] = fn()
                 except Exception as ex:
@@ -1420,7 +1434,7 @@ def p_gateway(tid, params):
 def p_mail_search(tid, params):
     T = f"/t/{tid}"
     f = {k: (params.get(k) or "").strip()[:200] for k, _, _ in FIELDS}
-    today = utcnow().date()
+    today = local_today()
     f["start"] = params.get("start") if DATE_RX.match(params.get("start") or "") else (today - dt.timedelta(days=7)).isoformat()
     f["end"] = params.get("end") if DATE_RX.match(params.get("end") or "") else today.isoformat()
     ran = any(f[k] for k, _, _ in FIELDS) or params.get("go") == "1"
@@ -1490,7 +1504,7 @@ def p_mail_search(tid, params):
         sc = sophos_cell(r)
         link = url(f"{T}/message", mid=r["message_id"], d=(r["received"] or "")[:10]) if r["message_id"] else None
         to = ", ".join(sorted(set(m["to"]))[:3]) + (f" +{len(set(m['to'])) - 3}" if len(set(m["to"])) > 3 else "")
-        rows.append(((a(link, (r["received"] or "")[:16].replace("T", " ")) if link else e(r["received"])),
+        rows.append(((a(link, show(r["received"], 16)) if link else e(show(r["received"], 16))),
                      e(r["sender"]), e(to), a(link, r["subject"] or "(no subject)") if link else e(r["subject"]),
                      # Microsoft calls it Delivered once Sophos has accepted it, even when Sophos then holds it
                      "Not delivered: Sophos holds it" if "Still in quarantine" in sc and len(set(m["to"])) == 1 else
@@ -1499,9 +1513,9 @@ def p_mail_search(tid, params):
                      a(link, "History ›") if link else ""))
     notes = "".join(f'<div class="card msg">{e(n)}</div>' for n in res["notes"])
     body += notes + f'<h2>{len(order):,} message(s)' + (" (showing the newest 500)" if len(order) > 500 else "") + \
-        f'</h2><p class="muted">{e(res["start"][:10])} to {e(res["end"][:10])} · ' + \
+        f'</h2><p class="muted">{e(local_day(res["start"]))} to {e(local_day(res["end"]))} · ' + \
         a(url(f"{T}/mail-search", **{k: v for k, v in f.items() if v}, go=1, fresh=1), "Search again") + "</p>" + \
-        table(["Received (UTC)", "From", "To", "Subject", "Delivery", "Sophos quarantine", ""], rows,
+        table(["Received", "From", "To", "Subject", "Delivery", "Sophos quarantine", ""], rows,
               "No message matches. Check the dates, or use part of an address instead of the full name.")
     return page("Find email", crumbs, body)
 
@@ -1563,21 +1577,21 @@ def p_message(tid, params):
                 rows.append((who(c["mailbox"]), e(c["folder"]), "Yes" if c.get("read") else "No" if c.get("read") is False else "—",
                              a(c["link"], "Open in Outlook on the web") if c.get("link") else
                              e("No direct link: the user brings it back with Recover deleted items, or an admin finds it with a Purview content search")))
-        body += f'<h2>Where it is now</h2><p class="muted">Checked {e(h["checked"][:16].replace("T", " "))} UTC. The Outlook link ' \
+        body += f'<h2>Where it is now</h2><p class="muted">Checked {e(show(h["checked"], 16))}. The Outlook link ' \
                 'opens for the mailbox owner, or anyone with access to that mailbox.</p>' + \
                 table(["Mailbox", "Folder", "Read", "Open"], rows)
     steps = []
     for s in h["steps"]:
         link = s.get("link")
         rec = a(link, s.get("link_text") or "Record") if link else ""
-        steps.append((e(MT.fmt_time(s["time"]).replace(" UTC", "")), kind_icon(s["kind"]),
+        steps.append((e(MT.fmt_time(s["time"], zone=False)), kind_icon(s["kind"]),
                       who(s["who"]), e(s["text"]), rec))
-    body += "<h2>Step by step</h2>" + table(["When (UTC)", "", "Who", "What happened", ""], steps,
+    body += "<h2>Step by step</h2>" + table(["When", "", "Who", "What happened", ""], steps,
                                             "No steps found for this message.")
     if h["rows"]:
         body += "<h2>Delivery per recipient</h2>" + table(
-            ["Recipient", "Status", "Time (UTC)", "From IP", "To IP", "Size#"],
-            [(who(r["recipient"]), e(r["status"]), e((r["received"] or "")[:19].replace("T", " ")), e(r["from_ip"]),
+            ["Recipient", "Status", "Time", "From IP", "To IP", "Size#"],
+            [(who(r["recipient"]), e(r["status"]), e(show(r["received"])), e(r["from_ip"]),
               e(r["to_ip"]), f'{(r["size"] or 0) // 1024:,} KB') for r in h["rows"]])
     for n in h["notes"]:
         body += f'<div class="card msg">{e(n)}</div>'
@@ -1589,7 +1603,7 @@ def p_message(tid, params):
              f'<li>{a("https://central.sophos.com/manage/email/quarantine", "Sophos Central: email quarantine")}</li></ul></details>')
     body += f'<p>{a(url(f"{T}/message", mid=mid, d=d, fresh=1), "Check again now")}</p>'
     return page(h["subject"] or "(no subject)", crumbs, body,
-                f'From {e(h["sender"] or "?")} · times are UTC · every step links to its source record')
+                f'From {e(h["sender"] or "?")} · every step links to its source record')
 
 
 def p_mail_threats(tid, params):
@@ -1607,7 +1621,7 @@ def p_mail_threats(tid, params):
                    [user_link(t["tenant_id"], t["mailbox"]) if "@" in (t["mailbox"] or "") else e(t["mailbox"]),
                     a(f'{T}/mail-threat/{t["id"]}', threat_label(t)), e(reasons[0] if reasons else ""),
                     user_link(t["tenant_id"], t["actor"]) if "@" in (t["actor"] or "") else e(t["actor"] or "—"),
-                    a(f'{T}/mail-threat/{t["id"]}', (t["last_seen"] or "")[:16].replace("T", " ")),
+                    a(f'{T}/mail-threat/{t["id"]}', show(t["last_seen"], 16)),
                     a(url(base, status=t["status"]), t["status"])])
     cols = ["Severity"] + (["Tenant"] if not tid else []) + ["Mailbox", "What", "Why it was flagged", "Changed by",
                                                               "Last change", "Status"]
@@ -1783,7 +1797,7 @@ def p_settings(params):
     secs = "".join(f'<option value="{v}" {"selected" if c.get("SMTP_SECURITY") == v else ""}>{e(l)}</option>'
                    for v, l in (("starttls", "STARTTLS (usually port 587)"), ("tls", "TLS from the start (usually port 465)"),
                                 ("none", "None (only inside a trusted network)")))
-    conn_state = (f'Connected: alerts are sent from <b>{e(st.get("account"))}</b> (since {e((st.get("connected_at") or "")[:16].replace("T", " "))} UTC).'
+    conn_state = (f'Connected: alerts are sent from <b>{e(st.get("account"))}</b> (since {e(show(st.get("connected_at"), 16))}).'
                   if st.get("refresh_token") else "No mailbox connected yet.")
     status_line = ("Email alerts are <b>on</b> (" + ("SMTP relay" if meth == "relay" else "Microsoft 365") + ")."
                    if "email" in chans else "Email alerts are <b>off</b> or not complete yet. Alerts wait on the Alerts page until a channel works.")
@@ -2156,7 +2170,7 @@ email involves a customer whose AI analysis is off. Emails of customers that are
             for r in ec_rows()]
     return page("Email check", [("/", "All tenants"), (None, "Email check")],
                 shown_note(params) + up + "<h2>Earlier checks</h2>" +
-                table(["Checked (UTC)", "Verdict", "Confidence", "Subject", "Sender", "Reply to"], rows, "No emails checked yet."),
+                table(["Checked", "Verdict", "Confidence", "Subject", "Sender", "Reply to"], rows, "No emails checked yet."),
                 "Drop in an email a customer is worried about: it is checked for malware, phishing and spam, and you get a report, "
                 "the block-list steps and a reply for the customer.")
 
@@ -2303,7 +2317,7 @@ address only, never by whole domain.</p></div>''')
     sdi = r.get("sender_domain_info") or {}
     age = sdi.get("age") or {}
     kv = [("From", f'{e(h.get("from_name") or "")} &lt;{e(h.get("from"))}&gt;'), ("Reply-To", e(h.get("reply_to") or "—")),
-          ("Return-Path", e(h.get("return_path") or "—")), ("Subject", e(h.get("subject"))), ("Date", e(h.get("date"))),
+          ("Return-Path", e(h.get("return_path") or "—")), ("Subject", e(h.get("subject"))), ("Date", e(show_mail_date(h.get("date")))),
           ("Message-ID", f'<code>{e(h.get("message_id"))}</code>'),
           ("Sent from", e(h.get("origin_ip") or "—") + (f' ({e(h.get("origin_country"))})' if h.get("origin_country") else "") +
            (f', HELO {e(h.get("helo"))}' if h.get("helo") else "")),
@@ -2362,7 +2376,7 @@ address only, never by whole domain.</p></div>''')
     # footer
     L = r.get("lookups") or {}
     used = ", ".join(k for k, v in (L.get("services") or {}).items() if v)
-    foot = [f'Checked {e(when(d["created"]))} UTC · file {e(d["filename"])} ({d["size"]:,} bytes)',
+    foot = [f'Checked {e(when(d["created"]))} · file {e(d["filename"])} ({d["size"]:,} bytes)',
             f'Lookups: {e(used)}' + (f' · VirusTotal requests: {L.get("vt_used")}' if L.get("vt_used") else ""),
             (f'AI: {e(r.get("ai_model"))}, ${r.get("ai_cost") or 0:.3f} · {a(f"/email-check/{cid}/ai-sent", "exactly what was sent to the AI")} '
              f'(the customer\'s names, addresses and domain were replaced before sending)') if r.get("ai") else "AI: not used"]
@@ -2797,7 +2811,7 @@ def p_set_tenant(tid, params):
                                  ("Entra ID P1", "Yes" if t.get("premium") else "No: Microsoft gives no sign-in log, last sign-in dates or MFA report for this tenant. "
                                   "The audit log, admin roles, Conditional Access, licenses and Secure Score still work."), ("Checked", when(chk))])
     if t["state"] == "active":
-        out += (f'<div class="card"><span class="sev okb">Connected</span> since {when(t.get("started"))} UTC. {a(f"/t/{tid}", "Open the tenant ›")} '
+        out += (f'<div class="card"><span class="sev okb">Connected</span> since {when(t.get("started"))}. {a(f"/t/{tid}", "Open the tenant ›")} '
                 f'<span class="muted">The first data shows up within about 15 minutes of starting.</span></div>{facts if chk else ""}')
         out += btn(f"{T}/check", "Check the connection again")
         out += exo_card(tid, t, T)
@@ -3074,11 +3088,14 @@ class Handler(BaseHTTPRequestHandler):
         LOCAL.sess, self._cookies, self._sid, self._stale = None, [], None, False
         if not self.host_ok():
             return False
-        sid = None
+        sid = tz = None
         for part in (self.headers.get("Cookie") or "").split(";"):
             k, _, v = part.strip().partition("=")
             if k == AUTH.COOKIE:
                 sid = v
+            elif k == "m365tool_tz":
+                tz = v
+        set_zone(tz)                    # the browser's own time zone; without one, the server's
         if sid:
             LOCAL.sess = AUTH.lookup(sid)
             self._sid, self._stale = (sid, False) if LOCAL.sess else (None, True)

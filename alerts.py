@@ -23,7 +23,7 @@ import datetime as dt, json, logging, os, smtplib, ssl, sys, urllib.error, urlli
 from email.message import EmailMessage
 import findings as F
 import mailsend, settings
-from m365lib import ROOT, customer_tenants, db, iso, load_tenants, utcnow
+from m365lib import ROOT, customer_tenants, db, in_zone, iso, load_tenants, localize, show, utcnow
 
 log = logging.getLogger("alerts")
 CONF_FILE = settings.CONF_FILE
@@ -65,7 +65,8 @@ def evaluate(conn, tid, min_sev):
     """Compare current findings with stored state; write alert rows. Returns the new alert rows."""
     F.use(lambda: conn)
     now = iso(utcnow())
-    current = {f["key"]: f for f in F.findings(tid)}
+    with in_zone("UTC"):             # stored in UTC; converted for each reader (delivery below, the Alerts page)
+        current = {f["key"]: f for f in F.findings(tid)}
     old = {r["key"]: r for r in conn.execute("SELECT * FROM finding_state WHERE tenant_id=?", (tid,))}
     limit = SEV_ORDER.get(min_sev, 1)
     if not old and tid in customer_tenants() and not conn.execute("SELECT 1 FROM alerts WHERE tenant_id=? LIMIT 1", (tid,)).fetchone():
@@ -136,14 +137,14 @@ def teams_payload(c, a, tenant):
     items = json.loads(a.get("new_items") or "[]") if isinstance(a.get("new_items"), str) else list(a.get("new_items") or [])
     facts = [{"title": "Tenant", "value": tenant}, {"title": "Severity", "value": a["sev"]},
              {"title": "Change", "value": KIND_LABEL.get(a["kind"], a["kind"])},
-             {"title": "Time (UTC)", "value": (a.get("created") or iso(utcnow())).replace("T", " ")[:16]}]
+             {"title": "Time", "value": show(a.get("created") or iso(utcnow()), 16, True)}]
     shown = readable(items)
     if shown:
         facts.append({"title": "New items", "value": shown})
     card = {"type": "AdaptiveCard", "$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "version": "1.4",
             "body": [{"type": "TextBlock", "text": f'{KIND_LABEL.get(a["kind"], "")}: {a["title"]}', "weight": "Bolder",
                       "size": "Medium", "wrap": True, "color": "good" if a["kind"] == "resolved" else SEV_COLOR.get(a["sev"], "default")},
-                     {"type": "TextBlock", "text": a.get("detail") or "", "wrap": True},
+                     {"type": "TextBlock", "text": localize(a.get("detail") or ""), "wrap": True},
                      {"type": "FactSet", "facts": facts}],
             "actions": [{"type": "Action.OpenUrl", "title": "Open evidence", "url": full_link(c, a.get("link"))}]}
     return {"type": "message", "attachments": [{"contentType": "application/vnd.microsoft.card.adaptive",
@@ -165,8 +166,8 @@ def compose_email(c, a, tenant):
     mail = a.get("key") == "mail_threats" and a["kind"] != "resolved"
     subject = ("HIGH ALERT: " if mail else "") + "m365tool alert " + summary_line(a, tenant)
     items = json.loads(a.get("new_items") or "[]") if isinstance(a.get("new_items"), str) else list(a.get("new_items") or [])
-    lines = [f'{KIND_LABEL.get(a["kind"], a["kind"])}: {a["title"]}', "", a.get("detail") or "", "",
-             f"Tenant: {tenant}", f'Severity: {a["sev"]}']
+    lines = [f'{KIND_LABEL.get(a["kind"], a["kind"])}: {a["title"]}', "", localize(a.get("detail") or ""), "",
+             f"Tenant: {tenant}", f'Severity: {a["sev"]}', f'Time: {show(a.get("created") or iso(utcnow()), 16, True)}']
     if mail and items:
         lines += ["", "New since the last alert:"] + [f"- {i}" for i in items[:20]]
         lines += ["", "What to do now: check the rule or forward with the mailbox owner. If they did not set it up, remove it,",

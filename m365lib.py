@@ -1,5 +1,5 @@
 """Shared pieces for the m365tool dev stack: config, certificate sign-in, HTTP, database."""
-import base64, datetime as dt, hashlib, json, logging, os, sqlite3, subprocess, time, uuid
+import base64, contextlib, datetime as dt, email.utils, functools, hashlib, json, logging, os, re, sqlite3, subprocess, threading, time, uuid, zoneinfo
 import urllib.error, urllib.parse, urllib.request
 
 ROOT = "/srv/m365tool"
@@ -59,6 +59,129 @@ def iso(t):
 
 def parse(s):
     return dt.datetime.fromisoformat(s.replace("Z", "+00:00")).replace(tzinfo=None)
+
+
+# ---------------------------------------------------------------- showing times
+# Everything is stored in UTC. A dashboard page shows times in the time zone of the browser that asked for it
+# (dashboard.py sets it per request); alerts, email, the AI step and the command line use this server's time zone.
+_VIEW = threading.local()
+OLD_ZONES = {"America/Indianapolis": "America/Indiana/Indianapolis", "America/Fort_Wayne": "America/Indiana/Indianapolis",
+             "America/Louisville": "America/Kentucky/Louisville", "America/Buenos_Aires": "America/Argentina/Buenos_Aires",
+             "America/Catamarca": "America/Argentina/Catamarca", "America/Cordoba": "America/Argentina/Cordoba",
+             "America/Jujuy": "America/Argentina/Jujuy", "America/Mendoza": "America/Argentina/Mendoza",
+             "America/Coral_Harbour": "America/Atikokan", "America/Godthab": "America/Nuuk", "Asia/Calcutta": "Asia/Kolkata",
+             "Asia/Katmandu": "Asia/Kathmandu", "Asia/Saigon": "Asia/Ho_Chi_Minh", "Asia/Rangoon": "Asia/Yangon",
+             "Africa/Asmera": "Africa/Asmara", "Atlantic/Faeroe": "Atlantic/Faroe", "Pacific/Ponape": "Pacific/Pohnpei",
+             "Pacific/Truk": "Pacific/Chuuk", "Pacific/Enderbury": "Pacific/Kanton", "Europe/Kiev": "Europe/Kyiv"}
+
+
+@functools.lru_cache(maxsize=1)
+def _zones():
+    return zoneinfo.available_timezones()
+
+
+def set_zone(name):
+    """Time zone for everything this thread shows. None or an unknown name: this server's own time zone."""
+    name = name if name in _zones() else OLD_ZONES.get(name)
+    _VIEW.zone = zoneinfo.ZoneInfo(name) if name in _zones() else None
+
+
+def zone_name():
+    z = getattr(_VIEW, "zone", None)
+    return z.key if z else None
+
+
+@contextlib.contextmanager
+def in_zone(name):
+    old = zone_name()
+    set_zone(name)
+    try:
+        yield
+    finally:
+        set_zone(old)
+
+
+def _abbr(t):
+    n = t.strftime("%Z")
+    return n if n[:1].isalpha() else "UTC" + n       # some zones have no letters, only +03
+
+
+def to_local(s):
+    """Stored UTC text -> aware local datetime, or None when it is not a date with a time."""
+    if not isinstance(s, str) or not re.match(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d", s):
+        return None
+    try:
+        t = dt.datetime.fromisoformat(s.strip().replace("Z", "+00:00"))
+        return (t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)).astimezone(getattr(_VIEW, "zone", None))
+    except (ValueError, OverflowError, OSError):
+        return None                                  # e.g. 0001-01-01, which means "never" at Microsoft
+
+
+def show(s, n=19, zone=False):
+    """2026-12-30 10:29:28 in the viewer's time zone. n=16 leaves out the seconds; zone=True adds CST."""
+    t = to_local(s)
+    if not t:
+        return str(s or "").replace("T", " ")[:n]
+    return t.strftime("%Y-%m-%d %H:%M:%S")[:n] + (f" {_abbr(t)}" if zone else "")
+
+
+def zone_abbr():
+    return _abbr(to_local(iso(utcnow())))
+
+
+@functools.lru_cache(maxsize=100000)
+def _day(zone, minute):
+    return show(minute, 10)
+
+
+def local_day(s):
+    """The viewer's calendar day for a stored time. Also an SQL function on the dashboard's connection."""
+    return _day(zone_name(), s[:16]) if s else s
+
+
+def local_today():
+    return dt.date.fromisoformat(local_day(iso(utcnow())))
+
+
+def day_range(day):
+    """First second of a local day and of the day after it, as stored UTC text. An impossible date matches nothing."""
+    try:
+        d, z = dt.date.fromisoformat(day), getattr(_VIEW, "zone", None)
+        edge = lambda x: iso(dt.datetime.combine(x, dt.time(), tzinfo=z).astimezone(dt.timezone.utc))
+        return edge(d), edge(d + dt.timedelta(days=1))
+    except (ValueError, OverflowError):
+        return "9999", "9999"
+
+
+_MARKED = re.compile(r"\b\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z\b| ?UTC\b|\+00:00)")
+
+
+def localize(x, exact=False):
+    """Convert times inside text, lists and dicts. In running text only times marked as UTC are touched.
+    exact=True writes them as 2026-12-30T10:29:28-06:00, for raw records."""
+    if isinstance(x, dict):
+        return {k: localize(v, exact) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [localize(v, exact) for v in x]
+    if type(x) is not str or len(x) < 16:
+        return x
+
+    def one(s):
+        t = to_local(re.sub(r" ?UTC$", "", s))
+        return s if not t else t.isoformat() if exact else show(re.sub(r" ?UTC$", "", s), 19 if s.count(":") > 1 else 16, True)
+    if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|\+00:00)?", x):
+        return one(x)
+    return _MARKED.sub(lambda m: one(m[0]), x)
+
+
+def show_mail_date(s):
+    """An email's Date header, in the viewer's time zone."""
+    try:
+        t = email.utils.parsedate_to_datetime(s)
+        t = t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
+        return show(iso(t.astimezone(dt.timezone.utc)), 19, True)
+    except (ValueError, TypeError, OverflowError, AttributeError):
+        return s or ""
 
 
 def b64u(b):

@@ -14,7 +14,7 @@ Two ways a gateway is usually set up:
   gateway.py check     print the result for every tenant
 """
 import collections, datetime as dt, ipaddress, json, re, subprocess, sys
-from m365lib import db, load_tenants, utcnow
+from m365lib import db, load_tenants, localize, utcnow
 
 VENDORS = (("sophos", "Sophos"), ("mimecast", "Mimecast"), ("pphosted", "Proofpoint"), ("proofpoint", "Proofpoint"),
            ("barracuda", "Barracuda"), ("ess.barracudanetworks", "Barracuda"), ("trendmicro", "Trend Micro"),
@@ -291,7 +291,7 @@ if __name__ == "__main__":
     c = db(readonly=True)
     for t in load_tenants():
         r = check(c, t["tenant_id"])
-        print(json.dumps({k: v for k, v in r.items() if k != "evidence"}, indent=1, default=str)[:6000])
+        print(json.dumps(localize({k: v for k, v in r.items() if k != "evidence"}), indent=1, default=str)[:6000])
         ev = r.get("evidence") or {}
         print({k: v for k, v in ev.items() if k != "direct_list"})
     sys.exit(0)

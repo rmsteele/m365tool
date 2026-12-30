@@ -22,7 +22,7 @@ Config (config/ai.env on the encrypted disk):
 """
 import collections, datetime as dt, hashlib, ipaddress, json, logging, os, re, sys
 import findings as F
-from m365lib import ROOT, ai_allowed, db, iso, load_tenants, utcnow
+from m365lib import ROOT, ai_allowed, day_range, db, in_zone, iso, load_tenants, local_today, localize, utcnow
 
 log = logging.getLogger("analyst")
 CONF_FILE = f"{ROOT}/config/ai.env"
@@ -68,7 +68,10 @@ Judge the evidence, not the finding's title: say whether this is an attack, a mi
 behaviour, and how sure you are. Base every claim on the evidence given; when the evidence cannot settle a point, \
 say what would. Recommend concrete steps an MSP technician can take today in the Microsoft 365, Entra or Exchange \
 admin centers or PowerShell, in order, with the effect on users. Prefer the least disruptive fix that closes the \
-risk. The tool is read-only, so the technician carries out every step."""
+risk. The tool is read-only, so the technician carries out every step.
+
+Write every time in full, with its date and zone, exactly like 2026-12-28 20:05 UTC, also at both ends of a range and in \
+lists; never a time alone. The tool converts times in that form to the reader's time zone."""
 
 
 def conf():
@@ -419,7 +422,7 @@ def evidence_pack(conn, tid, f):
                                "conditional_access_policies": ca,
                                "security_defaults_on": bool(sd.get("isEnabled")) if isinstance(sd, dict) else None,
                                "secure_score_pct": F.pct(p["score"]["currentScore"], p["score"]["maxScore"]) if p["score"] else None},
-            "evidence_window": "last 7 days, UTC"}
+            "evidence_window": "last 7 days; every time here is UTC"}
     k = f["key"]
     if k in ("fail_spike", "legacy", "foreign"):
         if k == "fail_spike":
@@ -503,20 +506,20 @@ def fingerprint(f):
 def compose(conn, tid, key, bind=True):
     if bind:                      # the dashboard binds findings to its own per-thread connection
         F.use(lambda: conn)
-    f = next((x for x in F.findings(tid) if x["key"] == key), None)
-    if not f:
-        return None, None, None
-    red = build_redactor(conn, tid)
-    sent = red.obj(evidence_pack(conn, tid, f))
+    with in_zone("UTC"):          # always "2026-12-28 20:05:41 UTC", so the finding page can convert what the AI repeats
+        f = next((x for x in F.findings(tid) if x["key"] == key), None)
+        if not f:
+            return None, None, None
+        red = build_redactor(conn, tid)
+        sent = red.obj(localize(evidence_pack(conn, tid, f)))
     text = ("Analyze this finding. Evidence (JSON):\n\n" + json.dumps(sent, indent=1, default=str))
     return f, text, red
 
 
 # ---------------------------------------------------------------- calling Claude
 def calls_today(conn):
-    day = utcnow().strftime("%Y-%m-%d")
-    return conn.execute("SELECT COUNT(*) FROM ai_analyses WHERE substr(created,1,10)=? AND status IN ('ok','error')",
-                        (day,)).fetchone()[0]
+    return conn.execute("SELECT COUNT(*) FROM ai_analyses WHERE created>=? AND status IN ('ok','error')",
+                        (day_range(local_today().isoformat())[0],)).fetchone()[0]
 
 
 CLIENT = None   # tests can inject a stand-in client here

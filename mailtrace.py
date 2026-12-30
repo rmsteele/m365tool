@@ -18,7 +18,7 @@ Sources, all read-only:
   mailtrace.py search k=v   test a search from the command line (from, to, subject, text, start, end)
 """
 import base64, datetime as dt, json, logging, os, queue, re, subprocess, sys, threading, time, urllib.parse
-from m365lib import Token, db, http_get, iso, load_tenants, parse, utcnow
+from m365lib import Token, day_range, db, http_get, iso, load_tenants, local_day, parse, show, to_local, utcnow
 
 log = logging.getLogger("mailtrace")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -329,13 +329,13 @@ def search(tid, f, live=True):
     conn = db()
     prepare(conn)
     notes = []
-    end = parse(f["end"] + "T23:59:59") if f.get("end") else utcnow()
-    start = parse(f["start"] + "T00:00:00") if f.get("start") else end - dt.timedelta(days=10)
+    end = parse(day_range(f["end"])[1]) - dt.timedelta(seconds=1) if f.get("end") else utcnow()
+    start = parse(day_range(f["start"])[0]) if f.get("start") else end - dt.timedelta(days=10)
     if end > utcnow():
         end = utcnow()
     oldest = utcnow() - dt.timedelta(days=KEEP_DAYS)
     if start < oldest:
-        notes.append(f"Microsoft keeps message trace for 90 days, so the search starts at {oldest:%Y-%m-%d}.")
+        notes.append(f"Microsoft keeps message trace for 90 days, so the search starts at {local_day(iso(oldest))}.")
     fr, to, subj = (f.get("from") or "").strip().lower(), (f.get("to") or "").strip().lower(), (f.get("subject") or "").strip()
     if live:
         def addr(v):
@@ -416,12 +416,9 @@ def client_name(ci):
     return "an unknown program" if not ci else ci.split(";")[0].replace("Client=", "")
 
 
-def fmt_time(s):
-    try:
-        t = parse(s)
-        return t.strftime("%a %b %d %Y, %H:%M:%S UTC")
-    except Exception:
-        return s or "?"
+def fmt_time(s, zone=True):
+    t = to_local(s)
+    return f"{t:%a %b %d %Y}, {show(s, 19, zone)[11:]}" if t else s or "?"
 
 
 DETAIL_EVENTS = {
@@ -762,11 +759,11 @@ if __name__ == "__main__":
         res = search(t, dict(a.split("=", 1) for a in sys.argv[2:]))
         print(len(res["rows"]), "rows;", res["notes"])
         for r in res["rows"][:10]:
-            print(r["received"], r["sender"], "->", r["recipient"], r["status"], r["subject"][:50])
+            print(show(r["received"]), r["sender"], "->", r["recipient"], r["status"], r["subject"][:50])
     elif cmd == "history":
         h = history(t, sys.argv[2])
         print(summary(h))
         for s in h["steps"]:
-            print(s["time"], "|", s["text"])
+            print(show(s["time"]), "|", s["text"])
         print(h["notes"])
     stop_all()

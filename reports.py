@@ -12,7 +12,7 @@ A cell is either plain text or (text, href). Reports read only; nothing here cha
 import collections, datetime as dt, json, threading, time
 import findings as F
 from findings import MODERN_CLIENTS, snap, url
-from m365lib import parse, utcnow
+from m365lib import local_day, localize, parse, show, utcnow
 
 _PC, _PL = {}, threading.Lock()
 
@@ -505,7 +505,7 @@ def run(tid, rid, q, window=DEFAULT_WINDOW, limit=None, offset=0):
         out = []
         for x in rows:
             obj, det = describe(json.loads(x["raw"]))
-            out.append([((x["creation_time"] or "").replace("T", " ")[:19], f"{T}/event/{x['id']}"),
+            out.append([(show(x["creation_time"]), f"{T}/event/{x['id']}"),
                         (x["user_id"], url(f"{T}/events", user=x["user_id"])) if x["user_id"] else "—",
                         (x["operation"], url(f"{T}/events", workload=x["workload"], op=x["operation"])),
                         obj, det,
@@ -523,7 +523,7 @@ def run(tid, rid, q, window=DEFAULT_WINDOW, limit=None, offset=0):
         rows = q(f"SELECT id, created, upn, app, client_app, city, country, ip, error_code, failure_reason, ca_status FROM signins "
                  f"WHERE {w} ORDER BY created DESC{lim}", tid, since(window), *args)
         cols = ["Time", "User", "App", "Client", "Location", "IP", "Result", "Failure reason", "CA"]
-        out = [[((x["created"] or "").replace("T", " ")[:19], f"{T}/signin/{x['id']}"),
+        out = [[(show(x["created"]), f"{T}/signin/{x['id']}"),
                 (x["upn"], url(f"{T}/signins", user=x["upn"])), (x["app"], url(f"{T}/signins", app=x["app"])),
                 (x["client_app"], url(f"{T}/signins", client=x["client_app"])),
                 (", ".join(v for v in (x["city"], x["country"]) if v), url(f"{T}/signins", country=x["country"])) if x["country"] else "—",
@@ -545,7 +545,7 @@ def run(tid, rid, q, window=DEFAULT_WINDOW, limit=None, offset=0):
                    (", ".join(u["_skus"]), f"{T}/licenses") if u["_skus"] else "—",
                    ("Registered", url(f"{T}/users", f="all")) if u["_mfa_ok"] else
                    "Unknown" if u["_mfa_ok"] is None else ("None", url(f"{T}/users", f="nomfa")),
-                   (u["_last"] or "Never")[:16].replace("T", " ")]
+                   (show(u["_last"], 16) or "Never")]
             for k in r["extra"]:
                 if k == "_roles":
                     row.append(", ".join(u["_roles"]) or "—")
@@ -553,7 +553,7 @@ def run(tid, rid, q, window=DEFAULT_WINDOW, limit=None, offset=0):
                     row.append(methods(u))
                 else:
                     v = u.get(k)
-                    row.append("—" if v in (None, "") else str(v)[:19].replace("T", " ") if "DateTime" in k else str(v))
+                    row.append("—" if v in (None, "") else show(v) if "DateTime" in k else str(v))
             out.append(row)
         total = len(out)
         return cols, (out[offset:offset + limit] if limit else out), total
@@ -582,7 +582,7 @@ def describe(r):
         det = r["SiteUrl"]
     else:
         det = r.get("ClientInfoString") or ""
-    return str(obj)[:120], str(det)[:240]
+    return str(obj)[:120], localize(str(det))[:240]
 
 
 # ---- custom report functions
@@ -627,7 +627,7 @@ def c_license_users(tid, r, q, window):
             s = p["skus"].get(l["skuId"], {})
             rows.append([(u.get("displayName"), f"/t/{tid}/user/{u['id']}"), u.get("userPrincipalName"),
                          (s.get("skuPartNumber", l["skuId"]), f"/t/{tid}/license/{l['skuId']}"),
-                         "Yes" if u.get("accountEnabled") else "No", (u["_last"] or "Never")[:16].replace("T", " ")])
+                         "Yes" if u.get("accountEnabled") else "No", (show(u["_last"], 16) or "Never")])
     rows.sort(key=lambda x: (str(x[0][0]).lower(), x[2][0]))
     return ["User", "Sign-in name", "License", "Enabled", "Last sign-in"], rows
 
@@ -641,7 +641,7 @@ def c_groups(tid, r, q, window):
             "Mail-enabled security" if g.get("mailEnabled") and g.get("securityEnabled") else \
             "Distribution list" if g.get("mailEnabled") else "Security"
         rows.append([g.get("displayName"), t, "Dynamic" if "DynamicMembership" in (g.get("groupTypes") or []) else "Assigned",
-                     (g.get("createdDateTime") or "")[:10], g["id"]])
+                     show(g.get("createdDateTime"), 10), g["id"]])
     rows.sort(key=lambda x: (x[0] or "").lower())
     return ["Group", "Type", "Membership", "Created", "Object ID"], rows
 
@@ -660,7 +660,7 @@ def c_group_signins(tid, r, q, window):
         link = url(f"{T}/signins", **{key: x["k"]}) if key and x["k"] else url(f"{T}/signins", status="fail")
         out.append([(k, link), x["n"], (x["ok"], url(f"{T}/signins", status="ok", **({key: x["k"]} if key and x["k"] else {}))),
                     (x["bad"], url(f"{T}/signins", status="fail", **({key: x["k"]} if key and x["k"] else {}))),
-                    x["users"], x["ips"], (x["last"] or "")[:16].replace("T", " ")])
+                    x["users"], x["ips"], show(x["last"], 16)])
     return [{"country": "Country", "upn": "User", "app": "Application", "client_app": "Client type", "ip": "IP address",
              "failure_reason": "Failure reason"}[col], "Sign-ins", "Succeeded", "Failed", "Accounts", "IP addresses", "Last"], out
 
@@ -682,7 +682,7 @@ def c_new_country(tid, r, q, window):
     T = f"/t/{tid}"
     return ["User", "Country", "First successful sign-in", "Sign-ins since"], \
         [[(x["upn"], url(f"{T}/signins", user=x["upn"])), (x["country"], url(f"{T}/signins", user=x["upn"], country=x["country"])),
-          x["first"][:16].replace("T", " "), x["n"]] for x in rows if x["first"] >= s]
+          show(x["first"], 16), x["n"]] for x in rows if x["first"] >= s]
 
 
 def names_for(tid, ids):
@@ -705,7 +705,7 @@ def c_ca_policies(tid, r, q, window):
                      ", ".join((c.get("applications") or {}).get("includeApplications") or []),
                      ", ".join(c.get("clientAppTypes") or []),
                      ", ".join(g.get("builtInControls") or []) + (" (" + g.get("operator", "") + ")" if len(g.get("builtInControls") or []) > 1 else ""),
-                     (x.get("modifiedDateTime") or x.get("createdDateTime") or "")[:10]])
+                     show(x.get("modifiedDateTime") or x.get("createdDateTime"), 10)])
     return ["Policy", "State", "Users", "Apps", "Client types", "Grant", "Changed"], rows
 
 
@@ -738,6 +738,7 @@ def c_score_gaps(tid, r, q, window):
 def c_score_history(tid, r, q, window):
     rows = []
     for s in snap(tid, "secure_scores")[0]:
+        # Microsoft stamps each daily score 00:00 UTC: that is its date, not a moment to convert
         rows.append([(s.get("createdDateTime") or "")[:10], round(s.get("currentScore") or 0, 1), s.get("maxScore"),
                      f'{F.pct(s.get("currentScore") or 0, s.get("maxScore") or 0)}%', s.get("activeUserCount"), s.get("licensedUserCount")])
     return ["Date", "Score", "Max", "Percent", "Active users", "Licensed users"], rows
@@ -763,7 +764,7 @@ def c_mail_rules(tid, r, q, window):
                 if q("SELECT 1 FROM sqlite_master WHERE name='mail_threats'") else []:
             link = f"{T}/mail-threat/{t['id']}"
             rows.append([(t["status"], link), t["sev"], t["mailbox"], ((t["rule_name"] or t["kind"].replace("_", " ")), link),
-                         "; ".join(json.loads(t["reasons"] or "[]")), (t["last_seen"] or "")[:16].replace("T", " ")])
+                         "; ".join(json.loads(t["reasons"] or "[]")), show(t["last_seen"], 16)])
         return ["Status", "Severity", "Mailbox", "Rule", "Why flagged", "Last change"], rows
     if not data or not isinstance(data, dict) or not data.get("mailboxes"):
         msg = (data or {}).get("last_error") if isinstance(data, dict) else None
@@ -833,7 +834,7 @@ def c_tenant_info(tid, r, q, window):
     org = (snap(tid, "organization")[0] or [{}])[0]
     keys = ["displayName", "id", "countryLetterCode", "city", "state", "preferredLanguage", "createdDateTime", "tenantType",
             "onPremisesSyncEnabled", "onPremisesLastSyncDateTime", "technicalNotificationMails", "securityComplianceNotificationMails"]
-    return ["Setting", "Value"], [[k, json.dumps(org.get(k)) if isinstance(org.get(k), (list, dict)) else str(org.get(k))]
+    return ["Setting", "Value"], [[k, json.dumps(org.get(k)) if isinstance(org.get(k), (list, dict)) else show(org[k]) if k.endswith("DateTime") and org[k] else str(org.get(k))]
                                   for k in keys if k in org]
 
 
@@ -841,7 +842,7 @@ def c_audit_volume(tid, r, q, window):
     T = f"/t/{tid}"
     return ["Workload", "Operation", "Records", "Accounts", "Last"], \
         [[(x["workload"], url(f"{T}/activity", workload=x["workload"])), (x["operation"], url(f"{T}/events", workload=x["workload"], op=x["operation"])),
-          x["n"], x["u"], (x["last"] or "")[:16].replace("T", " ")]
+          x["n"], x["u"], show(x["last"], 16)]
          for x in q("SELECT workload, operation, COUNT(*) n, COUNT(DISTINCT user_id) u, MAX(creation_time) last FROM events "
                     "WHERE tenant_id=? AND creation_time>=? GROUP BY 1,2 ORDER BY 3 DESC", tid, since(window))]
 
@@ -892,7 +893,7 @@ def c_mailflow(tid, r, q, window):
         return ["Mail flow"], [[("Not collected yet: it starts with the Exchange inventory (Settings).", "/settings")]]
     which, T = r["which"], f"/t/{tid}"
     w, args, doms = mf_where(tid, which, window, q)
-    find = lambda **kw: url(f"{T}/mail-search", go=1, start=since(window)[:10] if window != "all" else None, **kw)
+    find = lambda **kw: url(f"{T}/mail-search", go=1, start=local_day(since(window)) if window != "all" else None, **kw)
     if which in ("by_sender", "by_recipient"):
         col = "sender" if which == "by_sender" else "recipient"
         rows = q(f"SELECT {col} k, COUNT(DISTINCT message_id) n, COUNT(*) rc, SUM(size) sz, MAX(received) last FROM mail_trace "
@@ -900,7 +901,7 @@ def c_mailflow(tid, r, q, window):
         key = "from" if col == "sender" else "to"
         return [("Sender" if col == "sender" else "Recipient"), "Messages", "Deliveries", "Total size (MB)", "Last"], \
             [[(x["k"], find(**{key: x["k"]})), (x["n"], find(**{key: x["k"]})), x["rc"], round((x["sz"] or 0) / 1048576, 1),
-              (x["last"] or "")[:16].replace("T", " ")] for x in rows]
+              show(x["last"], 16)] for x in rows]
     if which == "by_domain":
         ph = ",".join("?" * len(doms))
         rows = q(f"SELECT CASE WHEN {DOM('sender')} IN ({ph}) THEN {DOM('recipient')} ELSE {DOM('sender')} END d, "
@@ -909,15 +910,15 @@ def c_mailflow(tid, r, q, window):
                  *(doms * 3), *args, *(doms * 2))
         return ["Outside domain", "Sent to it", "Received from it", "Last"], \
             [[(x["d"], find(**{"to": "@" + x["d"]})), (x["sent"], find(to="@" + x["d"])), (x["recv"], find(**{"from": "@" + x["d"]})),
-              (x["last"] or "")[:16].replace("T", " ")] for x in rows]
+              show(x["last"], 16)] for x in rows]
     rows = q(f"SELECT * FROM mail_trace WHERE {w} ORDER BY received DESC", *args)
     out = []
     for x in rows:
         link = url(f"{T}/message", mid=x["message_id"], d=(x["received"] or "")[:10])
-        out.append([((x["received"] or "")[:16].replace("T", " "), link), (x["sender"], find(**{"from": x["sender"]})),
+        out.append([(show(x["received"], 16), link), (x["sender"], find(**{"from": x["sender"]})),
                     (x["recipient"], find(to=x["recipient"])), (x["subject"] or "(no subject)", link), x["status"],
                     round((x["size"] or 0) / 1024)])
-    return ["Received (UTC)", "From", "To", "Subject", "Status", "Size (KB)"], out
+    return ["Received", "From", "To", "Subject", "Status", "Size (KB)"], out
 
 
 def _ti(q, tid, window):
@@ -962,14 +963,14 @@ def c_threats(tid, r, q, window):
             agg[dom][1] += "phish" in (d.get("Verdict") or "").lower() or "malware" in (d.get("Verdict") or "").lower()
             agg[dom][2] = max(agg[dom][2], d.get("CreationTime") or "")
         return ["Sender domain", "Detections", "Phish or malware", "Last"], \
-            [[(k, url(f"{T}/mail-search", go=1, **{"from": "@" + k})), v[0], v[1], v[2][:16].replace("T", " ")]
+            [[(k, url(f"{T}/mail-search", go=1, **{"from": "@" + k})), v[0], v[1], show(v[2], 16)]
              for k, v in sorted(agg.items(), key=lambda kv: -kv[1][0])]
     out = []
     for d in recs:
         mid = d.get("InternetMessageId") or ""
         link = url(f"{T}/message", mid=mid, d=(d.get("MessageTime") or "")[:10]) if mid else f"{T}/event/{d['_id']}"
         au = auth(d)
-        out.append([((d.get("MessageTime") or d.get("CreationTime") or "")[:16].replace("T", " "), link),
+        out.append([(show(d.get("MessageTime") or d.get("CreationTime"), 16), link),
                     ", ".join(_plist(d.get("Recipients")))[:120], d.get("P2Sender") or d.get("P1Sender") or "",
                     (d.get("Subject") or "(no subject)", link), d.get("Verdict") or "",
                     "; ".join(str(t) for t in _plist(d.get("ThreatsAndDetectionTech")))[:120],
@@ -977,7 +978,7 @@ def c_threats(tid, r, q, window):
                     "; ".join(str(o.get("Details") or "") for o in _plist(d.get("SystemOverrides")) if isinstance(o, dict)),
                     " ".join(f"{k} {au[k]}" for k in ("SPF", "DKIM", "DMARC") if au.get(k)),
                     ("Defender", d["EventDeepLink"]) if d.get("EventDeepLink") else ""])
-    return ["Time (UTC)", "Recipients", "Sender", "Subject", "Verdict", "Why", "Action", "Now in", "Delivered anyway because",
+    return ["Time", "Recipients", "Sender", "Subject", "Verdict", "Why", "Action", "Now in", "Delivered anyway because",
             "Sender checks", ""], out
 
 
@@ -986,15 +987,15 @@ def c_sophos(tid, r, q, window):
     which, T = r["which"], f"/t/{tid}"
     if which == "alerts":
         if not q("SELECT 1 FROM sqlite_master WHERE name='sophos_alerts'"):
-            return ["Raised (UTC)", "Severity", "Product", "Category", "Alert", "Person", "Device"], []
+            return ["Raised", "Severity", "Product", "Category", "Alert", "Person", "Device"], []
         rows = q("SELECT * FROM sophos_alerts WHERE tenant_id=? AND seen IS NOT NULL AND raised>=? ORDER BY raised DESC",
                  tid, since(window))
-        return ["Raised (UTC)", "Severity", "Product", "Category", "Alert", "Person", "Device"], \
-            [[(x["raised"] or "").replace("T", " ")[:16], (x["severity"] or "").title(), x["product"], x["category"],
+        return ["Raised", "Severity", "Product", "Category", "Alert", "Person", "Device"], \
+            [[show(x["raised"], 16), (x["severity"] or "").title(), x["product"], x["category"],
               (x["description"] or x["type"], "https://central.sophos.com/manage/overview/alerts"), x["person"] or "—",
               x["device"] or "—"] for x in rows]
     if not q("SELECT 1 FROM sqlite_master WHERE name='sophos_quarantine'"):
-        return ["Quarantined (UTC)", "For", "From", "Subject", "Reason"], []
+        return ["Quarantined", "For", "From", "Subject", "Reason"], []
     cond, args = "tenant_id=? AND quarantined>=?", [tid, since(window)]
     if which == "dangerous":
         cond += " AND kind='quarantine' AND reason NOT IN ('spam', 'bulk')"
@@ -1016,20 +1017,20 @@ def c_sophos(tid, r, q, window):
                                                 if k in ("spam", "bulk mail") else "so_dangerous"), w=window) \
             if which == "by_reason" else \
             url(f"{T}/mail-search", go=1, to=k) if which == "by_recipient" else url(f"{T}/mail-search", go=1, **{"from": "@" + k})
-        return [col, "Messages", "Last (UTC)"], [[(k, link(k)), v[0], v[1][:16].replace("T", " ")]
+        return [col, "Messages", "Last"], [[(k, link(k)), v[0], show(v[1], 16)]
                                                  for k, v in sorted(agg.items(), key=lambda kv: -kv[1][0])]
     out = []
     for x in rows:
         mid = x["mime_id"]
         link = url(f"{T}/message", mid=mid, d=(x["quarantined"] or "")[:10]) if mid else None
-        when = (x["quarantined"] or "").replace("T", " ")[:16]
+        when = show(x["quarantined"], 16)
         out.append([(when, link) if link else when,
                     x["for_recipient"] or x["recipients"], x["envelope_sender"] or x["sender"],
                     (x["subject"] or "(no subject)", link) if link else (x["subject"] or "(no subject)"),
                     "No longer in quarantine" if x["gone"] else "Still in quarantine",
                     SO.reason_text(x["reason"]) + (f" ({SO.detail_text(x['reason_detail'])})" if x["reason_detail"] else ""),
                     x["direction"], x["client_ip"], x["attachments"] or 0])
-    return ["Quarantined (UTC)", "For", "From", "Subject", "Now", "Reason", "Direction", "Sending IP", "Attachments"], out
+    return ["Quarantined", "For", "From", "Subject", "Now", "Reason", "Direction", "Sending IP", "Attachments"], out
 
 
 def c_admin_by_person(tid, r, q, window):
@@ -1039,7 +1040,7 @@ def c_admin_by_person(tid, r, q, window):
              "operation NOT IN ('UserLoggedIn','UserLoginFailed'))) GROUP BY 1,2 ORDER BY 3 DESC", tid, since(window))
     return ["Who", "Where", "Changes", "Different actions", "First", "Last"], \
         [[(x["u"], url(f"{T}/events", user=x["u"], workload=x["w"])), x["w"], (x["n"], url(f"{T}/events", user=x["u"], workload=x["w"])),
-          x["ops"], (x["first"] or "")[:16].replace("T", " "), (x["last"] or "")[:16].replace("T", " ")] for x in rows]
+          x["ops"], show(x["first"], 16), show(x["last"], 16)] for x in rows]
 
 
 def _dist_km(a_, b):
@@ -1068,9 +1069,9 @@ def c_si_travel(tid, r, q, window):
             if (km is not None and km / hours > 900) or (km is None and hours < 2):
                 out.append([(x["upn"], url(f"{T}/signins", user=x["upn"])),
                             (f'{prev["city"] or ""} {prev["country"]} ({prev["ip"]})'.strip(), f"{T}/signin/{prev['id']}"),
-                            prev["created"][:16].replace("T", " "),
+                            show(prev["created"], 16),
                             (f'{x["city"] or ""} {x["country"]} ({x["ip"]})'.strip(), f"{T}/signin/{x['id']}"),
-                            x["created"][:16].replace("T", " "), round(hours * 60), round(km) if km is not None else "?"])
+                            show(x["created"], 16), round(hours * 60), round(km) if km is not None else "?"])
         prev = cur
     out.reverse()
     return ["Account", "From", "At", "Then", "At", "Minutes apart", "Distance (km)"], out
@@ -1083,8 +1084,8 @@ def c_si_spray(tid, r, q, window):
              "GROUP BY ip HAVING accts>=5 ORDER BY accts DESC", tid, since(window))
     return ["IP address", "Accounts tried", "Failures", "Successes from this IP", "Country", "First", "Last"], \
         [[(x["ip"], url(f"{T}/signins", ip=x["ip"])), x["accts"], (x["fails"], url(f"{T}/signins", ip=x["ip"], status="fail")),
-          (x["ok"], url(f"{T}/signins", ip=x["ip"], status="ok")), x["country"], (x["first"] or "")[:16].replace("T", " "),
-          (x["last"] or "")[:16].replace("T", " ")] for x in rows]
+          (x["ok"], url(f"{T}/signins", ip=x["ip"], status="ok")), x["country"], show(x["first"], 16),
+          show(x["last"], 16)] for x in rows]
 
 
 def c_si_brute(tid, r, q, window):
@@ -1101,8 +1102,8 @@ def c_si_brute(tid, r, q, window):
                 continue
             recent = [f for f in fails if (parse(x["created"]) - parse(f["created"])).total_seconds() <= 86400]
             if len(recent) >= 10:
-                out.append([(u["upn"], url(f"{T}/signins", user=u["upn"])), len(recent), recent[0]["created"][:16].replace("T", " "),
-                            (x["created"][:16].replace("T", " "), f"{T}/signin/{x['id']}"), (x["ip"], url(f"{T}/signins", ip=x["ip"])),
+                out.append([(u["upn"], url(f"{T}/signins", user=u["upn"])), len(recent), show(recent[0]["created"], 16),
+                            (show(x["created"], 16), f"{T}/signin/{x['id']}"), (x["ip"], url(f"{T}/signins", ip=x["ip"])),
                             x["country"], len({f["ip"] for f in recent})])
             fails = []
     out.sort(key=lambda r_: r_[3][0], reverse=True)
@@ -1117,7 +1118,7 @@ def c_si_new_ip(tid, r, q, window):
     known = {x["upn"]: x["f"] for x in q("SELECT upn, MIN(created) f FROM signins WHERE tenant_id=? AND error_code=0 GROUP BY upn", tid)}
     return ["Account", "New IP address", "Place", "First sign-in from it", "Sign-ins since"], \
         [[(x["upn"], url(f"{T}/signins", user=x["upn"])), (x["ip"], url(f"{T}/signins", ip=x["ip"])),
-          f'{x["city"] or ""} {x["country"] or ""}'.strip(), x["first"][:16].replace("T", " "), x["n"]]
+          f'{x["city"] or ""} {x["country"] or ""}'.strip(), show(x["first"], 16), x["n"]]
          for x in rows if known.get(x["upn"], "") < x["first"]]
 
 
@@ -1133,7 +1134,7 @@ def c_mbx_clients(tid, r, q, window):
         agg[k][1] = max(agg[k][1], x["ips"])
         agg[k][2] = max(agg[k][2], x["last"] or "")
     return ["Who", "Program", "Access records", "IP addresses", "Last"], \
-        [[(u, url(f"{T}/events", user=u, op="MailItemsAccessed")), c, v[0], v[1], v[2][:16].replace("T", " ")]
+        [[(u, url(f"{T}/events", user=u, op="MailItemsAccessed")), c, v[0], v[1], show(v[2], 16)]
          for (u, c), v in sorted(agg.items(), key=lambda kv: -kv[1][0])]
 
 
@@ -1144,7 +1145,7 @@ def c_mbx_ips(tid, r, q, window):
              "GROUP BY 1 ORDER BY 2 DESC", tid, since(window))
     return ["IP address", "Access records", "Accounts", "Who", "First", "Last"], \
         [[(x["ip"] or "(none)", url(f"{T}/events", ip=x["ip"], op="MailItemsAccessed") if x["ip"] else None), x["n"], x["users"],
-          (x["who"] or "")[:160], (x["first"] or "")[:16].replace("T", " "), (x["last"] or "")[:16].replace("T", " ")] for x in rows]
+          (x["who"] or "")[:160], show(x["first"], 16), show(x["last"], 16)] for x in rows]
 
 
 def c_mbx_bulk_delete(tid, r, q, window):
@@ -1153,11 +1154,11 @@ def c_mbx_bulk_delete(tid, r, q, window):
     for x in q("SELECT user_id u, creation_time t, operation op, raw FROM events WHERE tenant_id=? AND creation_time>=? AND "
                "operation IN ('SoftDelete','HardDelete','MoveToDeletedItems')", tid, since(window)):
         n = len(json.loads(x["raw"]).get("AffectedItems") or []) or 1
-        k = (x["u"], x["t"][:13])
+        k = (x["u"], show(x["t"], 13))
         agg[k][0] += n
         agg[k][1].add(x["op"])
-    return ["Who", "Hour (UTC)", "Items deleted", "How"], \
-        [[(u, url(f"{T}/events", user=u, day=h[:10])), h.replace("T", " ") + ":00", v[0], ", ".join(sorted(v[1]))]
+    return ["Who", "Hour", "Items deleted", "How"], \
+        [[(u, url(f"{T}/events", user=u, day=h[:10])), h + ":00", v[0], ", ".join(sorted(v[1]))]
          for (u, h), v in sorted(agg.items(), key=lambda kv: kv[0][1], reverse=True) if v[0] >= 25]
 
 

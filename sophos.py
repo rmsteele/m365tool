@@ -21,7 +21,7 @@ Sophos drops a message from the quarantine list once it is released. outcomes() 
 """
 import datetime as dt, json, logging, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 import settings as ST
-from m365lib import ROOT, db, iso, load_tenants, parse, utcnow
+from m365lib import ROOT, db, iso, load_tenants, localize, parse, utcnow
 
 TOKEN_URL = "https://id.sophos.com/api/v2/oauth2/token"
 GLOBAL = "https://api.central.sophos.com"
@@ -648,6 +648,6 @@ if __name__ == "__main__":
             print(t["tenant_id"][:8], json.dumps(collect(c, t["tenant_id"])))
         sys.exit(0)
     r = test()
-    print(json.dumps({k: v for k, v in r.items() if k != "tenants"}, indent=1),
+    print(json.dumps(localize({k: v for k, v in r.items() if k != "tenants"}), indent=1),
           f'\n{len(r.get("tenants") or [])} customer(s):', ", ".join(t["name"] or "?" for t in (r.get("tenants") or [])[:50]))
     sys.exit(0 if r["ok"] else 1)

@@ -19,7 +19,7 @@ Nothing is ever opened, rendered or run. Links are never visited. Read-only towa
 import base64, collections, concurrent.futures, datetime as dt, email, email.header, email.policy, email.utils, hashlib, html, html.parser, io, ipaddress
 import json, logging, os, re, shutil, socket, struct, subprocess, sys, threading, time, urllib.error, urllib.parse
 import urllib.request, zipfile
-from m365lib import ROOT, db, iso, utcnow
+from m365lib import ROOT, db, iso, show_mail_date, utcnow
 
 log = logging.getLogger("emailcheck")
 STORE = f"{ROOT}/state/emailcheck"
@@ -1837,7 +1837,7 @@ def reports_text(r):
     h = r["headers_analysis"]
     ai = r.get("ai") or {}
     lines = [f"Suspicious email received by a small-business client ({ai.get('verdict') or r['prelim']['verdict']}).",
-             f"From: {h.get('from_name') or ''} <{h.get('from')}>", f"Subject: {h.get('subject')}", f"Date: {h.get('date')}"]
+             f"From: {h.get('from_name') or ''} <{h.get('from')}>", f"Subject: {h.get('subject')}", f"Date: {show_mail_date(h.get('date'))}"]
     if h.get("reply_to"):
         lines.append(f"Reply-To: {h['reply_to']}")
     if h.get("origin_ip"):

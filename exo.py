@@ -12,7 +12,7 @@ read-only Exchange roles given to the app (see README, "Exchange rule inventory"
   exo.py status    when it last ran and what it found
 """
 import json, logging, os, re, subprocess, sys, time
-from m365lib import ROOT, db, iso, load_tenants, utcnow
+from m365lib import ROOT, db, iso, load_tenants, show, utcnow
 
 log = logging.getLogger("exo")
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exo_inventory.ps1")
@@ -129,7 +129,7 @@ def status():
             print(t["tenant_id"], "never run")
             continue
         d = json.loads(r["data"])
-        print(t["tenant_id"], "taken", r["taken"], "ok" if r["ok"] else "FAILED", d.get("last_error", ""),
+        print(t["tenant_id"], "taken", show(r["taken"]), "ok" if r["ok"] else "FAILED", d.get("last_error", ""),
               f'mailboxes {len(d.get("mailboxes") or [])}, inbox rules {len(d.get("inbox_rules") or [])}, '
               f'mail flow rules {len(d.get("transport_rules") or [])}, errors {len(d.get("errors") or [])}')
     return 0
