@@ -1090,7 +1090,7 @@ def c_si_spray(tid, r, q, window):
 
 def c_si_brute(tid, r, q, window):
     T = f"/t/{tid}"
-    out = []
+    out, at = [], {}
     for u in q("SELECT upn FROM signins WHERE tenant_id=? AND created>=? AND error_code<>0 GROUP BY upn HAVING COUNT(*)>=10",
                tid, since(window)):
         evs = q("SELECT id, created, error_code, ip, country FROM signins WHERE tenant_id=? AND upn=? AND created>=? ORDER BY created",
@@ -1102,11 +1102,12 @@ def c_si_brute(tid, r, q, window):
                 continue
             recent = [f for f in fails if (parse(x["created"]) - parse(f["created"])).total_seconds() <= 86400]
             if len(recent) >= 10:
+                at[f"{T}/signin/{x['id']}"] = x["created"]
                 out.append([(u["upn"], url(f"{T}/signins", user=u["upn"])), len(recent), show(recent[0]["created"], 16),
                             (show(x["created"], 16), f"{T}/signin/{x['id']}"), (x["ip"], url(f"{T}/signins", ip=x["ip"])),
                             x["country"], len({f["ip"] for f in recent})])
             fails = []
-    out.sort(key=lambda r_: r_[3][0], reverse=True)
+    out.sort(key=lambda r_: at[r_[3][1]], reverse=True)
     return ["Account", "Failures before", "First failure", "Then succeeded at", "From IP", "Country", "Failing IPs"], out
 
 
@@ -1150,16 +1151,17 @@ def c_mbx_ips(tid, r, q, window):
 
 def c_mbx_bulk_delete(tid, r, q, window):
     T = f"/t/{tid}"
-    agg = collections.defaultdict(lambda: [0, set()])
+    agg, first = collections.defaultdict(lambda: [0, set()]), {}
     for x in q("SELECT user_id u, creation_time t, operation op, raw FROM events WHERE tenant_id=? AND creation_time>=? AND "
                "operation IN ('SoftDelete','HardDelete','MoveToDeletedItems')", tid, since(window)):
         n = len(json.loads(x["raw"]).get("AffectedItems") or []) or 1
-        k = (x["u"], show(x["t"], 13))
+        k = (x["u"], show(x["t"], 13))         # the viewer's own hour, such as 2026-12-30 3 PM
         agg[k][0] += n
         agg[k][1].add(x["op"])
+        first[k] = min(first.get(k, x["t"]), x["t"])
     return ["Who", "Hour", "Items deleted", "How"], \
-        [[(u, url(f"{T}/events", user=u, day=h[:10])), h + ":00", v[0], ", ".join(sorted(v[1]))]
-         for (u, h), v in sorted(agg.items(), key=lambda kv: kv[0][1], reverse=True) if v[0] >= 25]
+        [[(u, url(f"{T}/events", user=u, day=h[:10])), h, v[0], ", ".join(sorted(v[1]))]
+         for (u, h), v in sorted(agg.items(), key=lambda kv: first[kv[0]], reverse=True) if v[0] >= 25]
 
 
 CUSTOM = {k[2:]: v for k, v in globals().items() if k.startswith("c_")}

@@ -22,7 +22,7 @@ Config (config/ai.env on the encrypted disk):
 """
 import collections, datetime as dt, hashlib, ipaddress, json, logging, os, re, sys
 import findings as F
-from m365lib import ROOT, ai_allowed, day_range, db, in_zone, iso, load_tenants, local_today, localize, utcnow
+from m365lib import ROOT, ai_allowed, day_range, db, for_storage, iso, load_tenants, local_today, localize, utcnow
 
 log = logging.getLogger("analyst")
 CONF_FILE = f"{ROOT}/config/ai.env"
@@ -506,7 +506,7 @@ def fingerprint(f):
 def compose(conn, tid, key, bind=True):
     if bind:                      # the dashboard binds findings to its own per-thread connection
         F.use(lambda: conn)
-    with in_zone("UTC"):          # always "2026-12-28 20:05:41 UTC", so the finding page can convert what the AI repeats
+    with for_storage():           # always "2026-12-28 20:05:41 UTC", so the finding page can convert what the AI repeats
         f = next((x for x in F.findings(tid) if x["key"] == key), None)
         if not f:
             return None, None, None

@@ -17,8 +17,11 @@ class Zones(unittest.TestCase):
 
     def test_winter_summer_and_day(self):
         M.set_zone("America/Chicago")
-        self.assertEqual(M.show("2026-12-30T05:30:00Z"), "2026-12-29 23:30:00")
-        self.assertEqual(M.show("2026-07-01T05:30:00", 16, True), "2026-07-01 00:30 CDT")
+        self.assertEqual(M.show("2026-12-30T05:30:00Z"), "2026-12-29 11:30:00 PM")
+        self.assertEqual(M.show("2026-07-01T05:30:00", 16, True), "2026-07-01 12:30 AM CDT")
+        self.assertEqual(M.show("2026-12-30T18:05:00", 16), "2026-12-30 12:05 PM")
+        self.assertEqual(M.show("2026-12-30T21:05:00", 13), "2026-12-30 3 PM")
+        self.assertEqual(M.show("2026-12-30T05:30:00", 10), "2026-12-29")
         self.assertEqual(M.local_day("2026-12-30T05:59:59"), "2026-12-29")
         self.assertEqual(M.day_range("2026-12-29"), ("2026-12-29T06:00:00", "2026-12-30T06:00:00"))
         self.assertEqual(M.day_range("2026-03-08"), ("2026-03-08T06:00:00", "2026-03-09T05:00:00"))   # 23-hour day
@@ -26,9 +29,9 @@ class Zones(unittest.TestCase):
         self.assertEqual(M.day_range("2026-13-45"), ("9999", "9999"))
 
     def test_other_zones(self):
-        for z, want in (("America/New_York", "2026-12-30 00:30 EST"), ("America/Indianapolis", "2026-12-30 00:30 EST"),
-                        ("Asia/Calcutta", "2026-12-30 11:00 IST"), ("UTC", "2026-12-30 05:30 UTC"),
-                        ("../../etc/passwd", "2026-12-29 23:30 CST"), ("Nope/Zone", "2026-12-29 23:30 CST"), (None, "2026-12-29 23:30 CST")):
+        for z, want in (("America/New_York", "2026-12-30 12:30 AM EST"), ("America/Indianapolis", "2026-12-30 12:30 AM EST"),
+                        ("Asia/Calcutta", "2026-12-30 11:00 AM IST"), ("UTC", "2026-12-30 5:30 AM UTC"),
+                        ("../../etc/passwd", "2026-12-29 11:30 PM CST"), ("Nope/Zone", "2026-12-29 11:30 PM CST"), (None, "2026-12-29 11:30 PM CST")):
             M.set_zone(z)
             self.assertEqual(M.show("2026-12-30T05:30:00Z", 16, True), want, z)
 
@@ -37,22 +40,30 @@ class Zones(unittest.TestCase):
         self.assertEqual(M.show("2026-12-30"), "2026-12-30")
         self.assertEqual(M.show("0001-01-01T00:00:00Z"), "0001-01-01 00:00:00Z"[:19])
         self.assertEqual(M.show_mail_date("rubbish"), "rubbish")
-        self.assertEqual(M.show_mail_date("Tue, 29 Dec 2026 21:00:00 -0800"), "2026-12-29 23:00:00 CST")
+        self.assertEqual(M.show_mail_date("Tue, 29 Dec 2026 21:00:00 -0800"), "2026-12-29 11:00:00 PM CST")
 
     def test_text_and_raw(self):
-        self.assertEqual(M.localize("changed at 2026-12-28 21:00 UTC."), "changed at 2026-12-28 15:00 CST.")
+        self.assertEqual(M.localize("changed at 2026-12-28 21:00 UTC."), "changed at 2026-12-28 3:00 PM CST.")
         self.assertEqual(M.localize("rule 2026-12-28 21:00 stays"), "rule 2026-12-28 21:00 stays")
         self.assertEqual(M.localize({"CreationTime": "2026-12-28T21:00:00", "n": 5, "l": ["2026-07-01T00:00:00.1234567Z"]}, True),
-                         {"CreationTime": "2026-12-28T15:00:00-06:00", "n": 5, "l": ["2026-06-30T19:00:00.123456-05:00"]})
-        self.assertEqual(MT.fmt_time("2026-12-30T05:30:00"), "Tue Dec 29 2026, 23:30:00 CST")
+                         {"CreationTime": "2026-12-28 3:00:00 PM CST", "n": 5, "l": ["2026-06-30 7:00:00.1234567 PM CDT"]})
+        self.assertEqual(MT.fmt_time("2026-12-30T05:30:00"), "Tue Dec 29 2026, 11:30:00 PM CST")
+
+    def test_storage_form(self):
+        M.set_zone("America/Chicago")
+        with M.for_storage():
+            kept = M.show("2026-12-30T21:05:00", 16, True)
+        self.assertEqual(kept, "2026-12-30 21:05 UTC")
+        self.assertEqual(M.localize(kept), "2026-12-30 3:05 PM CST")
+        self.assertEqual(M.zone_name(), "America/Chicago")
 
     def test_alert_delivery(self):
         a = {"kind": "new", "sev": "High", "title": "T", "key": "x", "detail": "at 2026-12-28 21:00 UTC.", "link": "/", "new_items": "[]",
              "created": "2026-12-30T05:30:00"}
         c = {"DASHBOARD_BASE": "http://x"}
         for text in (alerts.compose_email(c, a, "Cust")[1], json.dumps(alerts.teams_payload(c, a, "Cust"))):
-            self.assertIn("2026-12-28 15:00 CST", text)
-            self.assertIn("2026-12-29 23:30 CST", text)
+            self.assertIn("2026-12-28 3:00 PM CST", text)
+            self.assertIn("2026-12-29 11:30 PM CST", text)
             self.assertNotIn("UTC", text)
 
 
@@ -99,7 +110,7 @@ class Pages(unittest.TestCase):
         self.assertRegex(self.get("/", "Europe/London")[2], r"times (GMT|BST) ")
         self.assertRegex(self.get("/", "bad'zone<x>")[2], r"times C[SD]T ")
         rec = self.get(f"/t/{CUST}/event/ev-1", "America/Chicago")[2]
-        self.assertRegex(rec, rf"{self.yday}T2[23]:30:00-0[56]:00")
+        self.assertRegex(rec, rf"{self.yday} 1[01]:30:00 PM C[SD]T")
         rid = next(r["id"] for r in RP.R if r["kind"] == "events" and r["where"] == "1=1") if any(
             r["kind"] == "events" and r["where"] == "1=1" for r in RP.R) else None
         if rid:
@@ -114,7 +125,7 @@ class Pages(unittest.TestCase):
                 time.sleep(0.01)
             out[z] = j["result"]
         M.set_zone(None)
-        self.assertTrue(out["America/New_York"].endswith("00:30:00 EST") and out["Asia/Tokyo"].endswith("14:30:00 JST"), out)
+        self.assertTrue(out["America/New_York"].endswith(" 12:30:00 AM EST") and out["Asia/Tokyo"].endswith(" 2:30:00 PM JST"), out)
 
 
 if __name__ == "__main__":

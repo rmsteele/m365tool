@@ -92,13 +92,17 @@ def zone_name():
 
 
 @contextlib.contextmanager
-def in_zone(name):
-    old = zone_name()
-    set_zone(name)
+def for_storage():
+    """Text written now but read later (alert details, AI evidence): UTC on a 24-hour clock, marked UTC, so that
+    localize() can turn it into each reader's own time."""
+    old = zone_name(), getattr(_VIEW, "plain", False)
+    set_zone("UTC")
+    _VIEW.plain = True
     try:
         yield
     finally:
-        set_zone(old)
+        set_zone(old[0])
+        _VIEW.plain = old[1]
 
 
 def _abbr(t):
@@ -117,12 +121,20 @@ def to_local(s):
         return None                                  # e.g. 0001-01-01, which means "never" at Microsoft
 
 
+_CLOCK = {13: "%I %p", 16: "%I:%M %p", 19: "%I:%M:%S %p"}
+
+
 def show(s, n=19, zone=False):
-    """2026-12-30 10:29:28 in the viewer's time zone. n=16 leaves out the seconds; zone=True adds CST."""
+    """2026-12-30 3:29:28 PM in the viewer's time zone. n is the length to keep of the stored text: 16 leaves out the
+    seconds, 13 the minutes, 10 the time. zone=True adds CST. For reading only: sort by the stored value, not by this."""
     t = to_local(s)
     if not t:
         return str(s or "").replace("T", " ")[:n]
-    return t.strftime("%Y-%m-%d %H:%M:%S")[:n] + (f" {_abbr(t)}" if zone else "")
+    if n == 10 or getattr(_VIEW, "plain", False):
+        text = t.strftime("%Y-%m-%d %H:%M:%S")[:n]
+    else:
+        text = f"{t:%Y-%m-%d} " + t.strftime(_CLOCK[n]).lstrip("0")
+    return text + (f" {_abbr(t)}" if zone else "")
 
 
 def zone_abbr():
@@ -158,7 +170,7 @@ _MARKED = re.compile(r"\b\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z\b|
 
 def localize(x, exact=False):
     """Convert times inside text, lists and dicts. In running text only times marked as UTC are touched.
-    exact=True writes them as 2026-12-30T10:29:28-06:00, for raw records."""
+    exact=True also keeps fractions of a second, for raw records."""
     if isinstance(x, dict):
         return {k: localize(v, exact) for k, v in x.items()}
     if isinstance(x, (list, tuple)):
@@ -167,8 +179,11 @@ def localize(x, exact=False):
         return x
 
     def one(s):
-        t = to_local(re.sub(r" ?UTC$", "", s))
-        return s if not t else t.isoformat() if exact else show(re.sub(r" ?UTC$", "", s), 19 if s.count(":") > 1 else 16, True)
+        s0 = re.sub(r" ?UTC$", "", s)
+        if not to_local(s0):
+            return s
+        out, part = show(s0, 19 if s.count(":") > 1 else 16, True), re.search(r":\d\d(\.\d*[1-9])", s0)
+        return re.sub(r"(:\d\d:\d\d)", lambda m: m[1] + part[1], out, count=1) if exact and part else out
     if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|\+00:00)?", x):
         return one(x)
     return _MARKED.sub(lambda m: one(m[0]), x)

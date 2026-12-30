@@ -108,7 +108,7 @@ a.tile:hover{border-color:var(--accent);text-decoration:none}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:900px){.grid2{grid-template-columns:1fr}}
 table{border-collapse:collapse;width:100%;background:var(--card)}th,td{text-align:left;padding:6px 10px;
 border-bottom:1px solid var(--line);vertical-align:top}th{font-size:12px;color:#344054;font-weight:600;background:#e6edf5}tr:hover td{background:#f3f6fb}
-td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}.tw{border:1px solid var(--line);border-radius:8px;overflow:auto;box-shadow:0 1px 2px rgba(16,24,40,.05)}
+td.t{white-space:nowrap}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}.tw{border:1px solid var(--line);border-radius:8px;overflow:auto;box-shadow:0 1px 2px rgba(16,24,40,.05)}
 .sev{display:inline-block;min-width:64px;text-align:center;border-radius:10px;padding:1px 8px;font-size:12px;font-weight:600;color:#fff}
 .Critical{background:var(--crit)}.High{background:var(--high)}.Medium{background:var(--med)}.Low{background:var(--low)}
 .Info{background:var(--info)}.okb{background:var(--ok)}
@@ -436,11 +436,14 @@ def tile(k, v, s="", href=None):
     return f'<a class="tile" href="{e(href)}">{inner}</a>' if href else f'<div class="tile">{inner}</div>'
 
 
+TIME_CELL = re.compile(r"(<a [^>]*>)?\d{4}-\d\d-\d\d \d{1,2}(:\d\d){0,2} [AP]M(</a>)?")
+
+
 def table(cols, rows, empty="Nothing to show."):
     if not rows:
         return f'<div class="card muted">{e(empty)}</div>'
     head = "".join(f'<th class="{"n" if c.endswith("#") else ""}">{e(c.rstrip("#"))}</th>' for c in cols)
-    body = "".join("<tr>" + "".join(f'<td class="{"n" if cols[i].endswith("#") else ""}">{v}</td>'
+    body = "".join("<tr>" + "".join(f'<td class="{"n" if cols[i].endswith("#") else "t" if TIME_CELL.fullmatch(str(v)) else ""}">{v}</td>'
                                     for i, v in enumerate(r)) + "</tr>" for r in rows)
     return f'<div class="tw"><table><tr>{head}</tr>{body}</table></div>'
 

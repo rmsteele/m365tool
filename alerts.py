@@ -23,7 +23,7 @@ import datetime as dt, json, logging, os, smtplib, ssl, sys, urllib.error, urlli
 from email.message import EmailMessage
 import findings as F
 import mailsend, settings
-from m365lib import ROOT, customer_tenants, db, in_zone, iso, load_tenants, localize, show, utcnow
+from m365lib import ROOT, customer_tenants, db, for_storage, iso, load_tenants, localize, show, utcnow
 
 log = logging.getLogger("alerts")
 CONF_FILE = settings.CONF_FILE
@@ -65,7 +65,7 @@ def evaluate(conn, tid, min_sev):
     """Compare current findings with stored state; write alert rows. Returns the new alert rows."""
     F.use(lambda: conn)
     now = iso(utcnow())
-    with in_zone("UTC"):             # stored in UTC; converted for each reader (delivery below, the Alerts page)
+    with for_storage():              # stored in UTC; converted for each reader (delivery below, the Alerts page)
         current = {f["key"]: f for f in F.findings(tid)}
     old = {r["key"]: r for r in conn.execute("SELECT * FROM finding_state WHERE tenant_id=?", (tid,))}
     limit = SEV_ORDER.get(min_sev, 1)
