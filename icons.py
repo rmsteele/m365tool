@@ -50,6 +50,7 @@ SYMBOLS = {
     "licenses": "M3 7h18v3a2 2 0 0 0 0 4v3H3v-3a2 2 0 0 0 0-4z M14 7v10",
     "score": "M3.5 17a8.5 8.5 0 1 1 17 0 M12 17l4.5-5.5 M12 17h.01",
     "search": "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z M16 16l5 5",
+    "history": "M4 12a8 8 0 1 0 2.5-5.8 M4 4v4h4 M12 8v4.5l3 2",
     "gateway": "M4 4h16v6H4z M4 14h16v6H4z M8 7h.01 M8 17h.01 M12 7h4 M12 17h4",
     # report tabs
     "mfa": "M7 2h10v20H7z M11 18h2 M10 8h4v4h-4z",

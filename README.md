@@ -207,6 +207,28 @@ Email methods, chosen on the page:
 High and Critical alerts, and test emails, are marked High importance (Graph `importance: high`, or the Importance and
 X-Priority headers over SMTP).
 
+## Search and change history (`search.py`, `history.py`)
+
+**Search** on the main menu covers every customer; the **Search history** tab covers one. Same page, seventeen kinds: mailbox
+access, groups, admin roles, accounts, licenses, forwarding and rules, sharing, files, apps, devices, settings, people
+(including people who left), sign-ins, email, Sophos quarantine and the full audit log. Any column sorts, and CSV follows the sort.
+
+- `history.index()` runs after every collector pass. It reads each new audit record once and writes what it means to
+  `changes` (who, what, which mailbox/group/role/file, by whom), about 3% of the size of the records themselves. Names are
+  resolved then, because Exchange names a mailbox by GUID and a person by display name. To add an operation, add a line
+  to `OPS` and raise `VERSION`; the next pass rebuilds the table.
+- `names` keeps every sign-in name and display name an object ever had here, so renamed and deleted people are still found.
+- Opening a mailbox item (`MailItemsAccessed`, half of all records) is not in `changes`; use the full audit log or the mailbox reports.
+- Records begin about a week before a customer was connected. The page says so next to every result: nothing on record is not "never".
+- Searches never leave this server. CSV cells that start with `= + - @` get a leading apostrophe, because subjects and file names come from outside.
+- **Lists.** `table()` lists sort in the browser when all rows are on the page (`sortable()` in nav.js). A list shown in
+  pages passes `sort=` so the server sorts all of it; column expressions are fixed in code, never taken from the address.
+
+```bash
+python3 history.py index     # read new records now
+python3 history.py rebuild   # start over from the stored records
+```
+
 ## Find email and message history (`mailtrace.py`, `exo_worker.ps1`)
 
 Dashboard tab **Find email** (`/t/<tenant>/mail-search`): any mix of From, To, Subject contains, Message text contains

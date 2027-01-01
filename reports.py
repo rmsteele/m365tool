@@ -9,7 +9,7 @@ Kinds
 
 A cell is either plain text or (text, href). Reports read only; nothing here changes the tenant.
 """
-import collections, datetime as dt, json, threading, time
+import collections, datetime as dt, json, threading, time, re
 import findings as F
 from findings import MODERN_CLIENTS, snap, url
 from m365lib import local_day, localize, parse, show, utcnow
@@ -491,7 +491,62 @@ def count(tid, rid, q, window=DEFAULT_WINDOW):
     return run(tid, rid, q, window, limit=1)[2]
 
 
-def run(tid, rid, q, window=DEFAULT_WINDOW, limit=None, offset=0):
+SHOWN = re.compile(r"(\d{4}-\d\d-\d\d)(?: (\d{1,2})(:\d\d(?::\d\d)?)? ([AP]M))?( [A-Z]{2,5})?")
+SEVERITY = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4, "informational": 4}
+
+
+def sort_key(c):
+    """Order one shown value the way a person expects: numbers by size, times by time, text without regard to case.
+    Empty values come last (the caller keeps them there when the order is turned round)."""
+    if isinstance(c, tuple):
+        c = c[0]
+    if isinstance(c, (int, float)):
+        return (0, c, "")
+    s = str(c if c is not None else "").strip()
+    m = SHOWN.fullmatch(s)
+    if m:
+        h = (int(m[2]) % 12 + (12 if m[4] == "PM" else 0)) if m[2] else 0
+        return (1, 0, f"{m[1]} {h:02d}{m[3] or ''}")
+    n = s.replace(",", "").rstrip("%")
+    if re.fullmatch(r"-?\d+(\.\d+)?", n):
+        return (0, float(n), "")
+    if s.lower() in SEVERITY:
+        return (0, SEVERITY[s.lower()], "")
+    return (2, 0, s.lower())
+
+
+def empty(c):
+    return (c[0] if isinstance(c, tuple) else c) in (None, "", "—", "?", "Never")
+
+
+def sort_rows(rows, col, desc):
+    full = [r for r in rows if not empty(r[col])]
+    full.sort(key=lambda r: sort_key(r[col]), reverse=desc)
+    return full + [r for r in rows if empty(r[col])]
+
+
+# Columns of the long lists that the database can sort itself. The others are worked out from each record, so sorting
+# by them reads every row of the report.
+EVENT_SORT = {0: "creation_time", 1: "user_id COLLATE NOCASE", 2: "operation COLLATE NOCASE", 5: "client_ip", 6: "result_status COLLATE NOCASE"}
+SIGNIN_SORT = {0: "created", 1: "upn COLLATE NOCASE", 2: "app COLLATE NOCASE", 3: "client_app COLLATE NOCASE", 4: "city COLLATE NOCASE", 5: "ip",
+               6: "error_code<>0", 7: "failure_reason COLLATE NOCASE", 8: "ca_status COLLATE NOCASE"}
+
+
+def run(tid, rid, q, window=DEFAULT_WINDOW, limit=None, offset=0, sort=None, desc=False):
+    """One report, in its own order or by column number `sort`. Returns (columns, rows, total)."""
+    if sort is None:
+        return run_plain(tid, rid, q, window, limit, offset)
+    sql = {"events": EVENT_SORT, "signins": SIGNIN_SORT}.get(BY_ID[rid]["kind"], {}).get(sort)
+    if sql:
+        return run_plain(tid, rid, q, window, limit, offset, f"({sql.split(' ')[0]} IS NULL OR {sql.split(' ')[0]}=''), {sql} {'DESC' if desc else 'ASC'}"
+                         if "<>" not in sql else f"{sql} {'DESC' if desc else 'ASC'}")
+    cols, rows, total = run_plain(tid, rid, q, window)
+    if 0 <= sort < len(cols):
+        rows = sort_rows(rows, sort, desc)
+    return cols, (rows[offset:offset + limit] if limit else rows), total
+
+
+def run_plain(tid, rid, q, window=DEFAULT_WINDOW, limit=None, offset=0, order=None):
     """Returns (columns, rows, total). `q(sql, *args)` is the caller's query function."""
     r = BY_ID[rid]
     T = f"/t/{tid}"
@@ -500,7 +555,7 @@ def run(tid, rid, q, window=DEFAULT_WINDOW, limit=None, offset=0):
         total = q(f"SELECT COUNT(*) n FROM events WHERE {w}", tid, since(window))[0]["n"]
         lim = f" LIMIT {int(limit)} OFFSET {int(offset)}" if limit else ""
         rows = q(f"SELECT id, creation_time, workload, operation, user_id, client_ip, result_status, raw FROM events "
-                 f"WHERE {w} ORDER BY creation_time DESC{lim}", tid, since(window))
+                 f"WHERE {w} ORDER BY {order + ', ' if order else ''}creation_time DESC{lim}", tid, since(window))
         cols = ["Time", "User", "Operation", "Object", "Detail", "IP", "Result"]
         out = []
         for x in rows:
@@ -521,7 +576,7 @@ def run(tid, rid, q, window=DEFAULT_WINDOW, limit=None, offset=0):
         total = q(f"SELECT COUNT(*) n FROM signins WHERE {w}", tid, since(window), *args)[0]["n"]
         lim = f" LIMIT {int(limit)} OFFSET {int(offset)}" if limit else ""
         rows = q(f"SELECT id, created, upn, app, client_app, city, country, ip, error_code, failure_reason, ca_status FROM signins "
-                 f"WHERE {w} ORDER BY created DESC{lim}", tid, since(window), *args)
+                 f"WHERE {w} ORDER BY {order + ', ' if order else ''}created DESC{lim}", tid, since(window), *args)
         cols = ["Time", "User", "App", "Client", "Location", "IP", "Result", "Failure reason", "CA"]
         out = [[(show(x["created"]), f"{T}/signin/{x['id']}"),
                 (x["upn"], url(f"{T}/signins", user=x["upn"])), (x["app"], url(f"{T}/signins", app=x["app"])),

@@ -193,6 +193,11 @@ def run():
                  events, signins, snap, "OK" if not errors else "ERRORS")
         rc = rc or (1 if errors else 0)
     try:
+        import history
+        log.info("history: %d change(s) added", history.index(c))
+    except Exception as e:
+        log.error("history failed: %s", e)
+    try:
         import alerts
         alerts.run(c)
     except Exception as e:
@@ -211,7 +216,8 @@ def reindex():
         c.execute("INSERT OR IGNORE INTO blobs VALUES (?,?,?,?,?,?,?)",
                   (fn[:-len(".jsonl.gz")], tid, ct, day + "T00:00:00", iso(utcnow()), len(recs), path))
     c.commit()
-    print("reindexed", n, "events")
+    import history
+    print("reindexed", n, "events;", history.index(c, rebuild=True), "changes")
 
 
 def status():

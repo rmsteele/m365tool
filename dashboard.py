@@ -108,7 +108,11 @@ a.tile:hover{border-color:var(--accent);text-decoration:none}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:900px){.grid2{grid-template-columns:1fr}}
 table{border-collapse:collapse;width:100%;background:var(--card)}th,td{text-align:left;padding:6px 10px;
 border-bottom:1px solid var(--line);vertical-align:top}th{font-size:12px;color:#344054;font-weight:600;background:#e6edf5}tr:hover td{background:#f3f6fb}
-td.t{white-space:nowrap}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}.tw{border:1px solid var(--line);border-radius:8px;overflow:auto;box-shadow:0 1px 2px rgba(16,24,40,.05)}
+td.t{white-space:nowrap}th.can{cursor:pointer;user-select:none}th.can:hover,th a.sorth:hover{color:var(--accent)}th a.sorth{color:inherit}th .dir{font-size:10px}
+form.hist .row{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:flex-end}form.hist label{display:block;font-size:12px;color:var(--muted)}
+form.hist input[type=search],form.hist input[type=date],form.hist select{display:block;margin-top:3px;padding:7px 9px;border:1px solid var(--line);border-radius:6px;font:inherit;background:#fff;color:var(--ink)}
+form.hist input.big{width:min(520px,80vw)}form.hist .ck{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--ink);padding-bottom:8px}
+.answer li{margin:5px 0}.wrap{overflow-wrap:anywhere}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}.tw{border:1px solid var(--line);border-radius:8px;overflow:auto;box-shadow:0 1px 2px rgba(16,24,40,.05)}
 .sev{display:inline-block;min-width:64px;text-align:center;border-radius:10px;padding:1px 8px;font-size:12px;font-weight:600;color:#fff}
 .Critical{background:var(--crit)}.High{background:var(--high)}.Medium{background:var(--med)}.Low{background:var(--low)}
 .Info{background:var(--info)}.okb{background:var(--ok)}
@@ -187,6 +191,7 @@ NAV_JS = """(function(){
       if (document.cookie.indexOf('m365tool_tz=' + tz) >= 0) { location.reload(); return; }
     }
   } catch (x) {}
+  sortable();
   var b = document.getElementById('back');
   function goBack(){
     var same = document.referrer && document.referrer.indexOf(location.origin + '/') === 0;
@@ -203,6 +208,56 @@ NAV_JS = """(function(){
     if (ev.button === 0 && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) { ev.preventDefault(); goBack(); }
   });
 })();
+/* Lists: click a heading to sort. Long lists that come in pages (.srv) are sorted by the server instead. */
+function sortable(){
+  var SEV = {critical: 0, high: 1, medium: 2, low: 3, info: 4, ok: 5};
+  function key(td){
+    var s = (td ? td.textContent : '').replace(/\\s+/g, ' ').trim(), m;
+    if (s === '' || s === '—' || s === '?' || /^never$/i.test(s)) return null;
+    if ((m = s.match(/^(\\d{4}-\\d\\d-\\d\\d)(?: (\\d{1,2})(?::(\\d\\d))?(?::(\\d\\d))? ([AP]M))?/)))
+      return [1, m[1] + (m[2] ? ('0' + (m[2] % 12 + (m[5] === 'PM' ? 12 : 0))).slice(-2) + (m[3] || '00') + (m[4] || '00') : '')];
+    if (/^just now/.test(s)) return [0, 0];                              // "5 min ago" counts as minus 5 minutes: newest is largest
+    if ((m = s.match(/^(\\d+) ?(s|sec|min|h|hour|d|day)s?( ago)?$/))) return [0, (m[3] ? -1 : 1) * m[1] * {s: 1, sec: 1, min: 60, h: 3600, hour: 3600, d: 86400, day: 86400}[m[2]]];
+    if ((m = s.match(/^-?[\\d,]+(\\.\\d+)?(?= ?(%|KB|MB|GB)?$)/))) return [0, parseFloat(m[0].replace(/,/g, '')) * ({KB: 1e3, MB: 1e6, GB: 1e9}[m[2]] || 1)];
+    var w = s.toLowerCase();
+    if (td.querySelector('.sev') && SEV.hasOwnProperty(w)) return [0, SEV[w]];
+    return [2, w];
+  }
+  var saved = (history.state && history.state.sorts) || {};
+  document.querySelectorAll('.tw:not(.srv) > table:not(.kv)').forEach(function(t, n){
+    var head = t.rows[0]; if (!head || t.rows.length < 3) return;
+    function run(i, desc){
+      var rows = Array.prototype.slice.call(t.rows, 1).map(function(r, j){ return {r: r, k: key(r.cells[i]), j: j}; });
+      rows.sort(function(x, y){
+        if (!x.k || !y.k) return x.k ? -1 : y.k ? 1 : x.j - y.j;          // empty cells stay at the bottom
+        var c = x.k[0] - y.k[0] || (x.k[0] === 2 ? x.k[1].localeCompare(y.k[1], undefined, {numeric: true}) : x.k[1] < y.k[1] ? -1 : x.k[1] > y.k[1] ? 1 : 0);
+        return (desc ? -c : c) || x.j - y.j;
+      });
+      rows.forEach(function(x){ x.r.parentNode.appendChild(x.r); });
+      head.querySelectorAll('.dir').forEach(function(d){ d.remove(); });
+      var d = document.createElement('span'); d.className = 'dir'; d.textContent = desc ? ' \\u25bc' : ' \\u25b2'; head.cells[i].appendChild(d);
+      t.setAttribute('data-sort', i + (desc ? 'd' : 'a'));
+    }
+    Array.prototype.forEach.call(head.cells, function(th, i){
+      if (!th.textContent.trim()) return;
+      th.className += ' can'; th.title = 'Sort by this column'; th.tabIndex = 0;
+      function go(){
+        var was = t.getAttribute('data-sort'), k = null;
+        for (var j = 1; j < t.rows.length && !k; j++) k = key(t.rows[j].cells[i]);
+        var first = k && k[0] !== 2 && !t.rows[1].cells[i].querySelector('.sev');      // numbers and times: largest or newest first
+        var desc = was === i + 'a' ? true : was === i + 'd' ? false : !!first;
+        run(i, desc);
+        saved[n] = [i, desc]; try { history.replaceState({sorts: saved}, ''); } catch (x) {}   // kept when you come back to this page
+      }
+      th.addEventListener('click', go);
+      th.addEventListener('keydown', function(ev){ if (ev.key === 'Enter') go(); });
+    });
+    if (saved[n] && head.cells[saved[n][0]]) run(saved[n][0], saved[n][1]);
+  });
+  document.querySelectorAll('a.sorth').forEach(function(x){              // re-sorting is not a new step for Back and Esc
+    x.addEventListener('click', function(ev){ if (ev.button === 0 && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) { ev.preventDefault(); location.replace(x.href); } });
+  });
+}
 /* Copy buttons: data-copy names the element whose text (or value) goes to the clipboard. */
 document.querySelectorAll('[data-copy]').forEach(function(btn){
   btn.addEventListener('click', function(){
@@ -404,7 +459,7 @@ def page(title, crumbs, body, sub="", refresh=None):
     return f"""<!doctype html><html><head><meta charset="utf-8"><title>{e(title)} · m365tool</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">{f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh else ""}{ICON_LINKS}<style>{CSS}</style></head><body>
 {IC.sprite()}<header><a class="brand" href="/" title="{e(V.PRODUCT)} {e(V.display_version())}">{icon("app", "ilogo")}<b>m365tool</b></a>
-<a href="/">{icon("tenants")}All tenants</a><a href="/findings">{icon("findings")}All findings</a><a href="/mail-threats">{icon("mailthreat")}Mail threats{badge}</a><a href="/reports">{icon("reports")}Reports</a><a href="/email-check">{icon("verdict")}Email check</a><a href="/alerts">{icon("alerts")}Alerts</a><a href="/health">{icon("health")}Collector health</a><a href="/settings">{icon("settings")}Settings</a><a id="aboutlink" href="/about">{icon("about")}About</a>
+<a href="/">{icon("tenants")}All tenants</a><a href="/findings">{icon("findings")}All findings</a><a href="/mail-threats">{icon("mailthreat")}Mail threats{badge}</a><a href="/search">{icon("search")}Search</a><a href="/reports">{icon("reports")}Reports</a><a href="/email-check">{icon("verdict")}Email check</a><a href="/alerts">{icon("alerts")}Alerts</a><a href="/health">{icon("health")}Collector health</a><a href="/settings">{icon("settings")}Settings</a><a id="aboutlink" href="/about">{icon("about")}About</a>
 <span class="sp"></span><span class="muted">dev · tenant read-only · times {e(zone_abbr())} · Esc = back</span><a class="ver" href="/about" title="About m365tool">v{e(V.SHORT)} · Build {V.BUILD}</a>{who_box()}</header>
 {mail_banner(mts)}<div class="crumbs">{cr}</div><main><div class="titlebar">{back}<h1>{e(title)}</h1></div>
 {f'<div class="sub">{sub}</div>' if sub else ''}{body}</main><dialog id="about" class="about" aria-label="About m365tool">{about_box(True)}</dialog><script src="/static/nav.js"></script></body></html>"""
@@ -439,13 +494,45 @@ def tile(k, v, s="", href=None):
 TIME_CELL = re.compile(r"(<a [^>]*>)?\d{4}-\d\d-\d\d \d{1,2}(:\d\d){0,2} [AP]M(</a>)?")
 
 
-def table(cols, rows, empty="Nothing to show."):
+def table(cols, rows, empty="Nothing to show.", sort=None):
+    """A list. Clicking a column heading sorts it: in the browser (nav.js) when every row is on the page. A list shown in
+    pages passes sort=(link(column, direction), column now, True when descending, columns that can be sorted), and its
+    headings ask the server, so the whole list is sorted and not just this page."""
     if not rows:
         return f'<div class="card muted">{e(empty)}</div>'
-    head = "".join(f'<th class="{"n" if c.endswith("#") else ""}">{e(c.rstrip("#"))}</th>' for c in cols)
+
+    def heading(i, c):
+        t = e(c.rstrip("#"))
+        if not sort or not t or i not in sort[3]:
+            return t
+        link, now, desc, _ = sort
+        nxt = "asc" if i == now and desc else "desc" if i == now else "desc" if c.endswith("#") or t in NEWEST_FIRST else "asc"
+        arrow = f' <span class="dir">{"▼" if desc else "▲"}</span>' if i == now else ""
+        return f'<a class="sorth" href="{e(link(i, nxt))}" title="Sort the whole list by this column">{t}{arrow}</a>'
+    head = "".join(f'<th class="{"n" if c.endswith("#") else ""}">{heading(i, c)}</th>' for i, c in enumerate(cols))
     body = "".join("<tr>" + "".join(f'<td class="{"n" if cols[i].endswith("#") else "t" if TIME_CELL.fullmatch(str(v)) else ""}">{v}</td>'
                                     for i, v in enumerate(r)) + "</tr>" for r in rows)
-    return f'<div class="tw"><table><tr>{head}</tr>{body}</table></div>'
+    return f'<div class="tw{" srv" if sort else ""}"><table><tr>{head}</tr>{body}</table></div>'
+
+
+NEWEST_FIRST = {"Time", "Received", "Quarantined", "Last sign-in"}
+
+
+def order_by(params, n, default=(0, True)):
+    """(column, descending) from ?sort=3&dir=asc, or the list's own order."""
+    s = params.get("sort") or ""
+    if not re.fullmatch(r"\d{1,2}", s) or int(s) >= n:
+        return default
+    return int(s), params.get("dir") == "desc"
+
+
+def sort_sql(exprs, col, desc, then):
+    """ORDER BY for one of our own column expressions; blanks last either way. `exprs` never comes from the address."""
+    x = exprs[col]
+    d = "DESC" if desc else "ASC"
+    if col == 0:                       # the time column, always filled in and indexed
+        return f"{x} {d}, {then}" if x != then.split(" ")[0] else f"{x} {d}"
+    return f"({x} IS NULL OR {x}=''), {x} COLLATE NOCASE {d}, {then}"
 
 
 def barlist(rows, link):
@@ -528,7 +615,7 @@ def tabs(tid, on):
     items = [("", "Overview", "overview"), ("/findings", "Findings", "findings"), ("/users", "Users", "users"),
              ("/signins", "Sign-ins", "signins"), ("/activity", "Activity", "activity"), ("/roles", "Admin roles", "roles"),
              ("/ca", "Conditional Access", "ca"), ("/licenses", "Licenses", "licenses"), ("/score", "Secure Score", "score"),
-             ("/reports", "Reports", "reports"), ("/mail-search", "Find email", "search"), ("/mail-gateway", "Email gateway", "gateway")]
+             ("/search", "Search history", "history"), ("/reports", "Reports", "reports"), ("/mail-search", "Find email", "search"), ("/mail-gateway", "Email gateway", "gateway")]
     return '<nav class="tabs">' + "".join(
         f'<a class="{"on" if k == on else ""}" href="/t/{e(tid)}{k}">{icon(i)}{e(v)}</a>' for k, v, i in items) + "</nav>"
 
@@ -786,7 +873,8 @@ def p_report(tid, rid, params):
     w = params.get("w") if params.get("w") in RP.WINDOWS else RP.DEFAULT_WINDOW
     qq = lambda sql, *a_: q(sql, *a_)
     if params.get("format") == "csv":
-        cols, rows, _ = RP.run(tid, rid, qq, w)
+        sc, sd = order_by(params, 40, (None, False))
+        cols, rows, _ = RP.run(tid, rid, qq, w, sort=sc, desc=sd)
         buf = io.StringIO()
         wr = csv.writer(buf)
         wr.writerow(cols)
@@ -794,14 +882,17 @@ def p_report(tid, rid, params):
             wr.writerow([c[0] if isinstance(c, tuple) else c for c in row])
         return ("csv", f"{rid}-{w}.csv", buf.getvalue())
     pg = int(params["page"]) if str(params.get("page", "")).isdigit() and int(params["page"]) > 0 else 1
-    cols, rows, total = RP.run(tid, rid, qq, w, limit=PAGE, offset=(pg - 1) * PAGE)
+    sc, sd = order_by(params, 40, (None, False))
+    cols, rows, total = RP.run(tid, rid, qq, w, limit=PAGE, offset=(pg - 1) * PAGE, sort=sc, desc=sd)
     base = f"{T}/report/{rid}"
-    keep = {"w": w}
+    srt = {"sort": sc, "dir": ("desc" if sd else "asc") if sc is not None else None}
+    keep = {"w": w, **srt}
     cat = dict(RP.CATEGORIES)[r["cat"]]
     top = (f'<div>{wpills(base, {}, w)}</div>' if RP.is_timed(r) else "") + \
-        f'<p>{total:,} row(s) · {a(url(base, w=w, format="csv"), "Download CSV")}</p>'
+        f'<p>{total:,} row(s) · {a(url(base, **keep, format="csv"), "Download CSV")}</p>'
     body = tabs(tid, "/reports") + top + pager(base, keep, pg, total) + \
-        table(cols, [tuple(cell(c) for c in row) for row in rows], "Nothing in this report for the selected window.") + \
+        table(cols, [tuple(cell(c) for c in row) for row in rows], "Nothing in this report for the selected window.",
+              sort=(lambda i, d: url(base, w=w, sort=i, dir=d), sc, sd, range(len(cols))) if total > PAGE else None) + \
         pager(base, keep, pg, total)
     return page(r["title"], tcrumbs(tid, (url(f"{T}/reports", w=w), "Reports"), (url(f"{T}/reports", cat=r["cat"], w=w), cat),
                                     (None, r["title"])), body, e(r["desc"]))
@@ -872,7 +963,12 @@ def p_user(tid, uid):
     return page(u.get("displayName") or upn, tcrumbs(tid, (f"/t/{tid}/users", "Users"), (None, u.get("displayName") or upn)), body)
 
 
-def signin_table(tid, rows):
+SIGNIN_COLS = ["created", "upn", "app", "client_app", "country||' '||city", "ip", "CASE error_code WHEN 0 THEN 'Success' ELSE 'Failed '||failure_reason END",
+               "ca_status"]
+EVENT_COLS = ["creation_time", "workload", "operation", "user_id", "client_ip", "result_status"]
+
+
+def signin_table(tid, rows, sort=None):
     return table(["Time", "User", "App", "Client", "Location", "IP", "Result", "CA"], [
         (a(f"/t/{tid}/signin/{r['id']}", show(r["created"])),
          a(url(f"/t/{tid}/signins", user=r["upn"]), r["upn"]), a(url(f"/t/{tid}/signins", app=r["app"]), r["app"]),
@@ -884,7 +980,7 @@ def signin_table(tid, rows):
          a(url(f"/t/{tid}/signins", status="ok"), "Success") if r["error_code"] == 0 else
          f'<a href="{e(url(f"/t/{tid}/signins", status="fail", user=r["upn"]))}"><span class="sev High">Failed</span></a> '
          f'<span class="muted">{e(r["failure_reason"])}</span>',
-         a(f"/t/{tid}/signin/{r['id']}", r["ca_status"])) for r in rows], "No sign-ins.")
+         a(f"/t/{tid}/signin/{r['id']}", r["ca_status"])) for r in rows], "No sign-ins.", sort)
 
 
 def p_signins(tid, params):
@@ -912,9 +1008,12 @@ def p_signins(tid, params):
     w = " AND ".join(where)
     n = q1(f"SELECT COUNT(*) FROM signins WHERE {w}", *args)
     pg = max(1, int(params.get("page", "1") or 1)) if str(params.get("page", "1")).isdigit() else 1
-    rows = q(f"SELECT * FROM signins WHERE {w} ORDER BY created DESC LIMIT ? OFFSET ?", *args, PAGE, (pg - 1) * PAGE)
+    sc, sd = order_by(params, len(SIGNIN_COLS))
+    rows = q(f"SELECT * FROM signins WHERE {w} ORDER BY {sort_sql(SIGNIN_COLS, sc, sd, 'created DESC')} LIMIT ? OFFSET ?", *args, PAGE, (pg - 1) * PAGE)
     base = f"/t/{tid}/signins"
-    keep = {k: v for k, v in params.items() if k != "page"}
+    keep = {k: v for k, v in params.items() if k not in ("page", "sort", "dir")}
+    ordered = {**keep, "sort": params.get("sort"), "dir": params.get("dir")}
+    srt = (lambda i, d: url(base, **{**keep, "sort": i, "dir": d}), sc, sd, range(len(SIGNIN_COLS))) if n > PAGE else None
 
     def grp(col, key, lim=10):
         return [(r["k"], r["n"]) for r in q(f"SELECT {col} k, COUNT(*) n FROM signins WHERE {w} GROUP BY 1 ORDER BY 2 DESC LIMIT {lim}", *args)]
@@ -946,7 +1045,7 @@ def p_signins(tid, params):
             f"SELECT failure_reason k, COUNT(*) n FROM signins WHERE {w} AND error_code<>0 GROUP BY 1 ORDER BY 2 DESC LIMIT 10", *args)],
             lambda v: url(base, **{**keep, "status": "fail"})) + \
         '</div><div><h2>By IP address</h2>' + barlist(grp("ip", "ip"), link("ip")) + "</div></div>" + \
-        "<h2>Sign-ins</h2>" + pager(base, keep, pg, n) + signin_table(tid, rows) + pager(base, keep, pg, n)
+        "<h2>Sign-ins</h2>" + pager(base, ordered, pg, n) + signin_table(tid, rows, srt) + pager(base, ordered, pg, n)
     return page("Sign-ins", tcrumbs(tid, (base, "Sign-ins")) + ([(None, "Filtered")] if keep else []), body,
                 "Interactive sign-ins from Entra ID, last 7 days. Click any bar to filter; filters stack.")
 
@@ -972,14 +1071,14 @@ def p_signin(tid, sid):
                                    (None, show(r["created"]))), body)
 
 
-def event_table(tid, rows):
+def event_table(tid, rows, sort=None):
     return table(["Time", "Workload", "Operation", "User", "IP", "Result"], [
         (a(f"/t/{tid}/event/{r['id']}", show(r["creation_time"])),
          a(url(f"/t/{tid}/activity", workload=r["workload"]), r["workload"]),
          a(url(f"/t/{tid}/events", workload=r["workload"], op=r["operation"]), r["operation"]),
          a(url(f"/t/{tid}/events", user=r["user_id"]), r["user_id"]) if "user_id" in r.keys() else "",
          a(url(f"/t/{tid}/events", ip=r["client_ip"]), r["client_ip"]) if r["client_ip"] else "—",
-         a(f"/t/{tid}/event/{r['id']}", r["result_status"]) if r["result_status"] else "—") for r in rows], "No events.")
+         a(f"/t/{tid}/event/{r['id']}", r["result_status"]) if r["result_status"] else "—") for r in rows], "No events.", sort)
 
 
 def p_activity(tid, params):
@@ -1032,10 +1131,13 @@ def p_events(tid, params):
     w = " AND ".join(where)
     n = q1(f"SELECT COUNT(*) FROM events WHERE {w}", *args)
     pg = int(params["page"]) if str(params.get("page", "")).isdigit() and int(params["page"]) > 0 else 1
+    sc, sd = order_by(params, len(EVENT_COLS))
     rows = q(f"SELECT id, creation_time, workload, operation, user_id, client_ip, result_status FROM events WHERE {w} "
-             f"ORDER BY creation_time DESC LIMIT ? OFFSET ?", *args, PAGE, (pg - 1) * PAGE)
+             f"ORDER BY {sort_sql(EVENT_COLS, sc, sd, 'creation_time DESC')} LIMIT ? OFFSET ?", *args, PAGE, (pg - 1) * PAGE)
     base = f"/t/{tid}/events"
-    keep = {k: v for k, v in params.items() if k != "page"}
+    keep = {k: v for k, v in params.items() if k not in ("page", "sort", "dir")}
+    ordered = {**keep, "sort": params.get("sort"), "dir": params.get("dir")}
+    srt = (lambda i, d: url(base, **{**keep, "sort": i, "dir": d}), sc, sd, range(len(EVENT_COLS))) if n > PAGE else None
     users = [(r["user_id"], r["n"]) for r in q(f"SELECT user_id, COUNT(*) n FROM events WHERE {w} GROUP BY 1 ORDER BY 2 DESC LIMIT 10", *args)]
     ips = [(r["client_ip"], r["n"]) for r in q(f"SELECT client_ip, COUNT(*) n FROM events WHERE {w} GROUP BY 1 ORDER BY 2 DESC LIMIT 10", *args)]
     dayrows = [(r["d"], r["n"]) for r in q(f"SELECT local_day(creation_time) d, COUNT(*) n FROM events WHERE {w} GROUP BY 1 ORDER BY 1 DESC", *args)]
@@ -1044,7 +1146,7 @@ def p_events(tid, params):
         '<div class="grid2"><div><h2>By account</h2>' + barlist(users, lambda v: url(base, **{**keep, "user": v})) + \
         '</div><div><h2>By IP address</h2>' + barlist(ips, lambda v: url(base, **{**keep, "ip": v})) + \
         '</div><div><h2>By day</h2>' + barlist(dayrows, lambda v: url(base, **{**keep, "day": v})) + "</div></div>" + \
-        f"<h2>Events ({n:,})</h2>" + pager(base, keep, pg, n) + event_table(tid, rows) + pager(base, keep, pg, n)
+        f"<h2>Events ({n:,})</h2>" + pager(base, ordered, pg, n) + event_table(tid, rows, srt) + pager(base, ordered, pg, n)
     crumbs = [(f"/t/{tid}/activity", "Activity")]
     if params.get("workload"):
         crumbs.append((url(f"/t/{tid}/activity", workload=params["workload"]), params["workload"]))
@@ -1254,6 +1356,10 @@ KIND_LABEL = {"new": "New finding", "escalated": "Severity raised", "evidence": 
               "resolved": "Resolved", "failure": "Collector failure"}
 
 
+ALERT_COLS = ["al.created", "t.name", "CASE al.sev WHEN 'Critical' THEN 1 WHEN 'High' THEN 2 WHEN 'Medium' THEN 3 WHEN 'Low' THEN 4 ELSE 5 END",
+              "al.kind", "al.title"]
+
+
 def p_alerts(params):
     try:
         q1("SELECT 1 FROM alerts LIMIT 1")
@@ -1269,9 +1375,12 @@ def p_alerts(params):
     w = " AND ".join(where)
     n = q1(f"SELECT COUNT(*) FROM alerts al WHERE {w}", *args)
     pg = int(params["page"]) if str(params.get("page", "")).isdigit() and int(params["page"]) > 0 else 1
+    sc, sd = order_by(params, len(ALERT_COLS))
     rows = q(f"SELECT al.*, t.name tname FROM alerts al LEFT JOIN tenants t USING(tenant_id) WHERE {w} "
-             f"ORDER BY al.id DESC LIMIT ? OFFSET ?", *args, PAGE, (pg - 1) * PAGE)
-    keep = {k: v for k, v in params.items() if k != "page"}
+             f"ORDER BY {sort_sql(ALERT_COLS, sc, sd, 'al.id DESC')} LIMIT ? OFFSET ?", *args, PAGE, (pg - 1) * PAGE)
+    keep = {k: v for k, v in params.items() if k not in ("page", "sort", "dir")}
+    ordered = {**keep, "sort": params.get("sort"), "dir": params.get("dir")}
+    srt = (lambda i, d: url("/alerts", **{**keep, "sort": i, "dir": d}), sc, sd, (0, 1, 2, 3, 4)) if n > PAGE else None
     waiting = q1("SELECT COUNT(*) FROM alerts WHERE notify=1 AND delivered_at IS NULL")
     sent = q1("SELECT COUNT(*) FROM alerts WHERE delivered_at IS NOT NULL")
 
@@ -1297,11 +1406,24 @@ def p_alerts(params):
                         for k, v in keep.items())
     body = '<div class="tiles">' + tile("Alerts recorded", f"{q1('SELECT COUNT(*) FROM alerts'):,}", "", "/alerts") + \
         tile("Sent", f"{sent:,}") + tile("Waiting to send", f"{waiting:,}", "no channel set up" if waiting else "", url("/alerts", sent="no")) + \
-        "</div>" + (f'<div class="card">Filters: {active}</div>' if active else "") + pager("/alerts", keep, pg, n) + \
-        table(["Time", "Tenant", "Severity", "Change", "Finding", "New items", "", "Delivery"], trows, "No alerts.") + \
-        pager("/alerts", keep, pg, n)
+        "</div>" + (f'<div class="card">Filters: {active}</div>' if active else "") + pager("/alerts", ordered, pg, n) + \
+        table(["Time", "Tenant", "Severity", "Change", "Finding", "New items", "", "Delivery"], trows, "No alerts.", srt) + \
+        pager("/alerts", ordered, pg, n)
     return page("Alerts", [("/", "All tenants"), (None, "Alerts")], body,
                 "Every change in findings: new, severity raised, new activity, resolved. High and Critical are sent.")
+
+
+def storage():
+    """Database and raw audit files together, how fast they grow (events of the last 7 full days), and what is left."""
+    import shutil
+    import m365lib as ML
+    gb = lambda n: f"{n / 1e9:.1f} GB"
+    db_size = sum(os.path.getsize(p) for p in (ML.DB_PATH, ML.DB_PATH + "-wal") if os.path.exists(p))
+    n = q1("SELECT COUNT(*) FROM events") or 0
+    week = q1("SELECT COUNT(*) FROM events WHERE creation_time>=?", iso(utcnow() - dt.timedelta(days=7))) or 0
+    free = shutil.disk_usage(os.path.dirname(ML.DB_PATH)).free
+    grow = f"about {gb(db_size / n * week * 52)} a year at last week's pace · " if n else ""
+    return gb(db_size), f"{grow}{gb(free)} free"
 
 
 def p_health(_):
@@ -1316,7 +1438,7 @@ def p_health(_):
             (a(f'/t/{r["tenant_id"]}', r["name"] or r["tenant_id"]), when(r["started"]), f'{int((parse(r["finished"]) - parse(r["started"])).total_seconds())} s',
              f'{r["blobs_new"]:,}', f'{r["events_new"]:,}', f'{r["signins_new"]:,}', "yes" if r["snapshot"] else "",
              "OK" if r["ok"] else f'<span class="sev High">Error</span> <span class="muted">{e(r["error"])}</span>') for r in runs])
-    totals = '<div class="tiles">' + tile("Audit events stored", f'{q1("SELECT COUNT(*) FROM events"):,}') + \
+    totals = '<div class="tiles">' + tile("Storage used", *storage()) + tile("Audit events stored", f'{q1("SELECT COUNT(*) FROM events"):,}') + \
         tile("Sign-ins stored", f'{q1("SELECT COUNT(*) FROM signins"):,}') + tile("Audit blobs", f'{q1("SELECT COUNT(*) FROM blobs"):,}') + \
         tile("Last run", ago(q1("SELECT MAX(finished) FROM runs"))) + \
         tile("m365tool version", V.SHORT, f"Build {V.BUILD} · {e(V.display_build_date())}", "/about") + "</div>"
@@ -2992,6 +3114,8 @@ def setup_post(f, ip):
 
 
 # ---------------------------------------------------------------- routing
+import search as SR
+SR.bind(sys.modules[__name__])
 TID = r"([0-9a-f-]{36})"
 ROUTES = [
     (r"/", lambda m, p: p_fleet(p)),
@@ -3000,6 +3124,8 @@ ROUTES = [
     (r"/findings", lambda m, p: p_all_findings(p)),
     (r"/alerts", lambda m, p: p_alerts(p)),
     (r"/reports", lambda m, p: p_fleet_reports(p)),
+    (r"/search", lambda m, p: SR.p_search(None, p)),
+    (rf"/t/{TID}/search", lambda m, p: SR.p_search(m[1], p)),
     (r"/mail-threats", lambda m, p: p_mail_threats(None, p)),
     (r"/settings", lambda m, p: p_settings(p)),
     (r"/settings/users", lambda m, p: p_set_users(p)),
