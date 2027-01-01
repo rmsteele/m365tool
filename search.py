@@ -59,7 +59,8 @@ LIST_COLS = {
 # table and time column, text that the search box looks in, who did it, who it was about, object
 SOURCE = {
     "changes": ("changes c", "c", "c.at", "c.who||' '||c.obj||' '||c.actor||' '||c.act||' '||c.detail", "c.actor", "c.who", "c.obj"),
-    "signins": ("signins s", "s", "s.created", "COALESCE(s.upn,'')||' '||COALESCE(s.ip,'')||' '||COALESCE(s.app,'')||' '||COALESCE(s.city,'')||' '||COALESCE(s.country,'')",
+    "signins": ("signins s", "s", "s.created", "COALESCE(s.upn,'')||' '||COALESCE(s.ip,'')||' '||COALESCE(s.app,'')||' '||COALESCE(s.city,'')||' '||COALESCE(s.country,'')"
+                "||' '||CASE s.error_code WHEN 0 THEN 'Success' ELSE 'Failed '||COALESCE(s.failure_reason,'') END",
                 "s.upn", "s.upn", None),
     "email": ("mail_trace m", "m", "m.received", "COALESCE(m.sender,'')||' '||COALESCE(m.recipient,'')||' '||COALESCE(m.subject,'')", None, None, None),
     "held": ("sophos_quarantine h", "h", "h.quarantined", "COALESCE(h.envelope_sender,'')||' '||COALESCE(h.sender,'')||' '||COALESCE(h.recipients,'')||' '||"
@@ -127,7 +128,13 @@ def where(f):
             continue
         if key == "find" and src == "audit" and f["deep"]:
             expr = "e.raw"
-        sql, a = words(f[key], expr)
+        text_, lands = f[key], []
+        if src == "signins" and key == "find":     # two capitals are a country code: RU must not find "Bruce"
+            lands = re.findall(r"(?<!\S)[A-Z]{2}(?!\S)", text_)
+            text_ = re.sub(r"(?<!\S)[A-Z]{2}(?!\S)", " ", text_)
+        sql, a = words(text_, expr)
+        if lands:
+            sql, a = " AND ".join(filter(None, [sql, f"s.country IN ({','.join('?' * len(lands))})"])), a + lands
         alts = []
         if src in ("changes", "signins", "audit") and not (src == "audit" and f["deep"]) and has("names"):
             alts = [x for x in H.also_known_as(D.con(), f["tenant"], f[key]) if f[key].lower() not in x.lower()]
@@ -309,6 +316,84 @@ def reach(f, src, total):
            f'Anything earlier cannot be seen here.</p><details><summary>When records begin for each customer</summary>{tab}</details>'
 
 
+# ---------------------------------------------------------------- questions in plain English (ask.py)
+def ask_box(tid, question=""):
+    import ask as Q
+    if not Q.ready():
+        return ""
+    if tid and not D.ai_allowed(tid):
+        return '<p class="muted">Questions in plain English are off for this customer, because AI is off for it. The search below works as usual.</p>'
+    return f'''<form class="hist card ask" method="post" action="/ask">{D.hidden()}<input type="hidden" name="tenant" value="{D.e(tid or "")}">
+<div class="row"><label>Ask in plain English<input class="big" type="search" name="q" maxlength="{Q.MAX_LEN}" required value="{D.e(question)}" placeholder="Was Jane ever in the billing mailbox?"></label>
+<button class="btn" type="submit" data-busy="Thinking…">Ask</button><button class="btn sec" type="submit" name="preview" value="1">Show what would be sent</button></div>
+<p class="muted" style="margin:8px 0 0">The AI only picks the search. Names in your question are swapped for placeholders first, and no records or results are sent.</p></form>'''
+
+
+def ask_card(params):
+    """What was asked and how it was understood, above the result."""
+    import ask as Q
+    r = Q.load(params.get("ask"), D.LOCAL.sess)
+    if not r:
+        return D.shown_note(params)
+    e, m = D.e, r["mapping"]
+    sent = D.a(f"/ask/{r['id']}", "What was sent ›")
+    fixed = "".join(f' Read “{e(a)}” as “{e(b)}”.' for a, b in m.get("fixed", []))
+    if r["status"] == "error":
+        return f'<div class="card"><b>The question could not be read</b><p>{e(r["error"])}</p><p>Use the search boxes below. {sent}</p></div>'
+    if r["status"] != "ok":
+        return ""
+    s = r["search"]
+    if not s:
+        return f'<div class="card"><b>No search fits that question</b><p>You asked: {e(r["question"])}</p><p>{e(r["reading"])}</p><p class="muted">{fixed} {sent}</p></div>'
+    extra = ""
+    if s["kind"] == "report" and not s["tenant"]:
+        import reports as RP
+        rep = RP.BY_ID[s["report"]]
+        extra = f"<p>The report <b>{e(rep['title'])}</b> is made for one customer at a time. Pick one:</p><p>" + "".join(
+            f'<a class="pill" href="/t/{t["tenant_id"]}/report/{rep["id"]}?ask={r["id"]}">{e(t["name"])}</a>' for t in D.q("SELECT tenant_id, name FROM tenants ORDER BY name")) + "</p>"
+    return f'<div class="card"><p style="margin-top:0">You asked: <b>{e(r["question"])}</b></p><p>Looked up: {e(r["reading"])}</p>{extra}' \
+           f'<p class="muted">Not what you meant? Change the boxes below, or ask again.{fixed} {sent}</p></div>'
+
+
+def ask_post(f):
+    """POST /ask -> where to go next."""
+    import ask as Q
+    tid = f.get("tenant") if D.q1("SELECT 1 FROM tenants WHERE tenant_id=?", f.get("tenant") or "") else None
+    home = f"/t/{tid}/search" if tid else "/search"
+    try:
+        aid = Q.ask(f.get("q"), tid, D.LOCAL.sess["id"], preview=f.get("preview") == "1")
+    except Q.Refused as ex:
+        return D.note(False, str(ex), home)
+    r = Q.load(aid, D.LOCAL.sess)
+    if r["status"] == "preview":
+        return f"/ask/{aid}"
+    s = r.get("search")
+    if not s or (s["kind"] == "report" and not s["tenant"]):
+        return D.url(home, ask=aid)
+    t = s.pop("tenant", "")
+    if s["kind"] == "report":
+        return D.url(f"/t/{t}/report/{s['report']}", ask=aid)
+    return D.url(f"/t/{t}/search" if t else "/search", **s, ask=aid)
+
+
+def p_ask(aid):
+    import ask as Q
+    r = Q.load(aid, D.LOCAL.sess)
+    if not r:
+        return None
+    e, T = D.e, f"/t/{r['tenant_id']}/search" if r["tenant_id"] else "/search"
+    pre = r["status"] == "preview"
+    swaps = D.table(["Placeholder", "What it stands for (stays here)"], [(e(k), e(v)) for k, v in r["mapping"]["map"].items()], "No names were found in the question.")
+    go = f'''<form class="inline" method="post" action="/ask">{D.hidden()}<input type="hidden" name="tenant" value="{e(r["tenant_id"])}"><input type="hidden" name="q" value="{e(r["question"])}">
+<button class="btn" type="submit" data-busy="Thinking…">Ask it now</button></form>''' if pre else ""
+    cost = "" if pre or not r["cost_usd"] else f'<p class="muted">{e(r["model"])} · {r["input_tokens"]} in / {r["output_tokens"]} out tokens · ${r["cost_usd"]:.4f}</p>'
+    got = f'<h2>What came back</h2><pre>{e(json.dumps(r["out"], indent=1))}</pre>' if r.get("out") else ""
+    return D.page("What would be sent" if pre else "What was sent", [("/", "All tenants"), (T, "Search"), (None, "Question")],
+                  f'<p>Your question: <b>{e(r["question"])}</b></p>{go}<h2>{"Would be sent" if pre else "Sent"}</h2><pre>{e(r["sent"])}</pre><h2>Names that stay on this server</h2>{swaps}{got}{cost}'
+                  f'<details><summary>The fixed instructions that go with every question</summary><pre>{e(Q.system())}</pre></details>',
+                  "Nothing has been sent yet." if pre else "The exact text sent to the AI, apart from the fixed instructions at the bottom.")
+
+
 # ---------------------------------------------------------------- the page
 def base(f):
     return f"/t/{f['tenant']}/search" if f.get("_one") else "/search"
@@ -355,11 +440,12 @@ def p_search(tid, params):
     if f["kind"] == "" and any(f[k] for k in ("find", "who", "obj", "by")):
         f["kind"] = "all"
     crumbs = D.tcrumbs(tid, (B, "Search history")) if tid else [("/", "All tenants"), (B, "Search")]
-    head = D.tabs(tid, "/search") if tid else ""
+    head = (D.tabs(tid, "/search") if tid else "") + ask_box(tid) + ask_card(params)
     title = "Search history" if tid else "Search"
     sub = ("Everything collected for this customer." if tid else "Everything collected, for every customer at once.") + \
-        " Searches run on this server only; nothing is sent to an AI or anyone else."
+        " Searches run on this server only."
     keep = {k: v for k, v in f.items() if v and k not in ("_one",) and not (tid and k == "tenant")}
+    asked = {"ask": params["ask"]} if re.fullmatch(r"\d{1,9}", params.get("ask") or "") else {}
     if not f["kind"]:
         cards = D.table(["Search", "What it answers"], [
             (f'<a href="{D.e(D.url(B, kind=k))}">{D.icon(ic)} {D.e(lab)}</a>', D.e(what)) for k, lab, ic, what, _ in KINDS])
@@ -391,11 +477,11 @@ def p_search(tid, params):
     shown = [c for i, c in enumerate(cols) if i not in hide]
     real = [i for i in range(len(cols)) if i not in hide]
     srt = {"sort": params.get("sort"), "dir": params.get("dir")} if (col, desc) != default else {}
-    link = lambda i, d: D.url(B, **keep, sort=real[i], dir=d)
+    link = lambda i, d: D.url(B, **keep, **asked, sort=real[i], dir=d)
     pills = "".join(f'<a class="pill {"on" if k[0] == f["kind"] else ""}" href="{D.e(D.url(B, **{**keep, "kind": k[0]}))}">{D.e(k[1])}</a>' for k in KINDS)
     said = "".join(f'<p class="muted">{D.e(n)}</p>' for n in notes)
     csv_link = D.a(D.url(B, **keep, **srt, format="csv"), "Download CSV") + (f" (first {MAX_CSV:,} rows)" if total > MAX_CSV else "") if total else ""
-    pgr = D.pager(B, {**keep, **srt}, pg, total)
+    pgr = D.pager(B, {**keep, **srt, **asked}, pg, total)
     body = head + form(f, tid) + f"<div>{pills}</div>" + (answer(f) if src == "changes" and has("changes") and pg == 1 else "") + \
         f"<h2>{D.e(kind[1])}: {total:,} found</h2><p>{csv_link}</p>" + said + pgr + \
         D.table(shown, [tuple(c for i, c in enumerate(h) if i not in hide) for h, _ in rows],

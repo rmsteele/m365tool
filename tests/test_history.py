@@ -158,6 +158,19 @@ class Searching(Base):
                     got[d] = sorted(map(tuple, rows))
                 self.assertEqual(got["asc"], got["desc"])
 
+    def test_country_and_result(self):
+        c = self.c
+        cols = "id, tenant_id, created, upn, app, ip, city, country, error_code, failure_reason"
+        for n, (u, land, code) in enumerate((("bruce@one.test", "US", 0), ("jane@one.test", "RU", 50126), ("jane@one.test", "RU", 0))):
+            c.execute(f"INSERT OR REPLACE INTO signins ({cols}) VALUES (?,?,?,?,?,?,?,?,?,?)", (f"s{n}", ONE, "2026-12-24T10:00:00", u, "Office", "203.0.113.5", "X", land, code, "Bad password" if code else ""))
+        c.commit()
+        try:
+            for find, n in (("RU", 2), ("Failed RU", 1), ("bru", 1), ("Success", 2), ("US RU", 3)):
+                self.assertIn(f"{n} found", self.page(kind="signins", find=find), find)
+        finally:
+            c.execute("DELETE FROM signins")
+            c.commit()
+
     def test_csv_cannot_carry_a_formula(self):
         self.assertEqual([S.safe(x) for x in ("=cmd()", "@x", "-5", "+1.5", "-x", "ok", None)], ["'=cmd()", "'@x", "-5", "+1.5", "'-x", "ok", ""])
 

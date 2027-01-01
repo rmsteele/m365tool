@@ -533,12 +533,12 @@ def get_client(c):
     return CLIENT
 
 
-def call_claude(c, text):
+def call_claude(c, text, system=SYSTEM, schema=OUTPUT_SCHEMA, max_tokens=16000):
     client = get_client(c)
     model = c["AI_MODEL"]
-    req = dict(model=model, max_tokens=16000, system=SYSTEM,
+    req = dict(model=model, max_tokens=max_tokens, system=system,
                messages=[{"role": "user", "content": text}],
-               output_config={"effort": c["AI_EFFORT"], "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}})
+               output_config={"effort": c["AI_EFFORT"], "format": {"type": "json_schema", "schema": schema}})
     if model in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5", "claude-fable-5-2", "claude-fable-5-1"):
         # Server-side fallback: if a safety classifier declines, the API retries on a suitable model.
         resp = client.beta.messages.create(betas=["server-side-fallback-2026-07-01"], fallbacks="default", **req)

@@ -208,6 +208,13 @@ NAV_JS = """(function(){
     if (ev.button === 0 && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) { ev.preventDefault(); goBack(); }
   });
 })();
+/* A question to the AI takes a few seconds: say so, and do not send it twice. */
+document.addEventListener('submit', function(ev){
+  var b = ev.submitter; if (!b || !b.getAttribute('data-busy')) return;
+  if (b.disabled) { ev.preventDefault(); return; }
+  setTimeout(function(){ var was = b.textContent; b.disabled = true; b.textContent = b.getAttribute('data-busy');
+    window.addEventListener('pageshow', function(){ b.disabled = false; b.textContent = was; }); }, 0);
+});
 /* Lists: click a heading to sort. Long lists that come in pages (.srv) are sorted by the server instead. */
 function sortable(){
   var SEV = {critical: 0, high: 1, medium: 2, low: 3, info: 4, ok: 5};
@@ -890,7 +897,7 @@ def p_report(tid, rid, params):
     cat = dict(RP.CATEGORIES)[r["cat"]]
     top = (f'<div>{wpills(base, {}, w)}</div>' if RP.is_timed(r) else "") + \
         f'<p>{total:,} row(s) · {a(url(base, **keep, format="csv"), "Download CSV")}</p>'
-    body = tabs(tid, "/reports") + top + pager(base, keep, pg, total) + \
+    body = tabs(tid, "/reports") + (SR.ask_card(params) if params.get("ask") else "") + top + pager(base, keep, pg, total) + \
         table(cols, [tuple(cell(c) for c in row) for row in rows], "Nothing in this report for the selected window.",
               sort=(lambda i, d: url(base, w=w, sort=i, dir=d), sc, sd, range(len(cols))) if total > PAGE else None) + \
         pager(base, keep, pg, total)
@@ -2202,6 +2209,8 @@ def save_email(f):
 
 def post_route(path, f):
     """POST handlers. Each returns the address to send the browser to."""
+    if path == "/ask":
+        return SR.ask_post(f)
     if path == "/settings/email":
         return note(*save_email(f))
     if path == "/settings/sophos":
@@ -3125,6 +3134,7 @@ ROUTES = [
     (r"/alerts", lambda m, p: p_alerts(p)),
     (r"/reports", lambda m, p: p_fleet_reports(p)),
     (r"/search", lambda m, p: SR.p_search(None, p)),
+    (r"/ask/(\d{1,9})", lambda m, p: SR.p_ask(m[1])),
     (rf"/t/{TID}/search", lambda m, p: SR.p_search(m[1], p)),
     (r"/mail-threats", lambda m, p: p_mail_threats(None, p)),
     (r"/settings", lambda m, p: p_settings(p)),

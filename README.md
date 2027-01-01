@@ -229,6 +229,20 @@ python3 history.py index     # read new records now
 python3 history.py rebuild   # start over from the stored records
 ```
 
+## Questions in plain English (`ask.py`)
+
+The box at the top of Search. Claude turns the question into one search or one report; this server runs it.
+
+- **What leaves:** the question, with every word outside a fixed vocabulary (ordinary English, Microsoft 365 terms, countries, short
+  numbers and dates) replaced by `name-1`, `name-2`, plus what each is ("person or mailbox", "customer", "not recognized here"), and today's
+  date. A name does not have to be known to be hidden. `unsafe()` checks the finished text separately and stops the call. No record,
+  result or count is ever sent, and the AI never sees what the search finds.
+- **What comes back** is a search name and its boxes. `to_search()` checks or drops each part; the boxes pass the same filters as typed ones.
+- **Off for a customer** whose AI is off: on its page, and for any question that names it or someone known only there.
+- "Show what would be sent" sends nothing. "What was sent" is kept with each question (`asks` in console.db), for the asker and admins.
+- `AI_ASK_DAILY_MAX` in `config/ai.env` (default 100) is separate from the limit for finding analyses. About 2.5 cents a question with Opus.
+- Adding a word to the vocabulary lets it leave: never add one that is also a name. Keep negations in it, or a question can turn round.
+
 ## Find email and message history (`mailtrace.py`, `exo_worker.ps1`)
 
 Dashboard tab **Find email** (`/t/<tenant>/mail-search`): any mix of From, To, Subject contains, Message text contains
